@@ -2023,6 +2023,9 @@ public final class BrowserEngine: WebMediaCommandDispatching {
             await registry.clearWebsiteData(for: .space(targetSpaceID))
             clearedCategories.append("cookies and cached site data")
         }
+        if scope.clearSiteData || scope.clearBookmarksAndFavorites {
+            faviconCache.clearSpace(targetSpaceID)
+        }
 
         // A72: Surface post-clear session snapshot & metadata refresh errors honestly!
         if storageAvailabilityState.isPersistent
@@ -5664,6 +5667,7 @@ public final class BrowserEngine: WebMediaCommandDispatching {
             teardownTabResources(for: tab.id)
         }
         favoritesBySpace.removeValue(forKey: id)
+        faviconCache.clearSpace(id)
         bookmarksCacheBySpace.removeValue(forKey: id)
         historyCacheBySpace.removeValue(forKey: id)
         siteExceptionsBySpace.removeValue(forKey: id)

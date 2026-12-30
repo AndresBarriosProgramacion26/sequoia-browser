@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Strict Redirect Validator Delegate (Same-Origin, Non-SSRF, Max 3 Hops, Zero Cookies)
 
-private final class FaviconRedirectValidatorDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+private final class FaviconRedirectValidatorDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private static let maxRedirectHops = 3
     private let hopCounts = OSAllocatedUnfairLock(initialState: [Int: Int]())
 
@@ -343,9 +343,9 @@ private final class FaviconSlotBox {
 @MainActor
 @Observable
 public final class FaviconCacheStore {
-    public static let defaultMaxDiskFileCount = 256
-    public static let defaultMaxDiskTotalBytes: Int64 = 16 * 1024 * 1024
-    public static let defaultMaxConcurrentFetches = 4
+    public nonisolated static let defaultMaxDiskFileCount = 256
+    public nonisolated static let defaultMaxDiskTotalBytes: Int64 = 16 * 1024 * 1024
+    public nonisolated static let defaultMaxConcurrentFetches = 4
 
     private static let memoryCacheCountLimit = 128
     private nonisolated static let maxIconPayloadBytes = 2_000_000

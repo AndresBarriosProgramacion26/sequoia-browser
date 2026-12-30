@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import WebKit
 import XCTest
@@ -313,6 +314,32 @@ private struct StubFileUploadChooser: FileUploadChoosing, Sendable {
         }
         return result
     }
+}
+
+@MainActor
+private final class StubAttachedSheetWindow: NSWindow {
+    var stubAttachedSheet: NSWindow?
+    override var attachedSheet: NSWindow? { stubAttachedSheet }
+}
+
+@MainActor
+private final class SavePanelPresentationRecorder {
+    var callCount = 0
+    var hostWindow: NSWindow?
+    var nameFieldStringValue: String?
+    var canCreateDirectories: Bool?
+    var isExtensionHidden: Bool?
+    var message: String?
+}
+
+@MainActor
+private final class OpenPanelPresentationRecorder {
+    var callCount = 0
+    var hostWindow: NSWindow?
+    var allowsMultipleSelection: Bool?
+    var canChooseDirectories: Bool?
+    var canChooseFiles: Bool?
+    var resolvesAliases: Bool?
 }
 
 @MainActor
@@ -2049,5 +2076,313 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         }
 
         await registry.destroyPrivateSession(privateSessionID)
+    }
+
+    func testDownloadAndUploadChoosersPreferWindowSheetOverAppModalAndFallbackSafely() async {
+        let offscreenFrame = NSRect(x: -10_000, y: -10_000, width: 640, height: 480)
+
+        let primaryBrowserWindow = NSWindow(
+            contentRect: offscreenFrame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        primaryBrowserWindow.isReleasedWhenClosed = false
+        primaryBrowserWindow.orderBack(nil)
+        defer { primaryBrowserWindow.close() }
+
+        let secondaryBrowserWindow = NSWindow(
+            contentRect: offscreenFrame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        secondaryBrowserWindow.isReleasedWhenClosed = false
+        secondaryBrowserWindow.orderBack(nil)
+        defer { secondaryBrowserWindow.close() }
+
+        let hiddenBrowserWindow = NSWindow(
+            contentRect: offscreenFrame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hiddenBrowserWindow.isReleasedWhenClosed = false
+        hiddenBrowserWindow.orderOut(nil)
+        defer { hiddenBrowserWindow.close() }
+
+        let borderlessPanel = NSPanel(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 240),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        borderlessPanel.isReleasedWhenClosed = false
+        borderlessPanel.orderBack(nil)
+        defer { borderlessPanel.close() }
+
+        let busySheetWindow = StubAttachedSheetWindow(
+            contentRect: offscreenFrame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        busySheetWindow.isReleasedWhenClosed = false
+        busySheetWindow.stubAttachedSheet = borderlessPanel
+        busySheetWindow.orderBack(nil)
+        defer {
+            busySheetWindow.stubAttachedSheet = nil
+            busySheetWindow.close()
+        }
+
+        // Preconditions on real offscreen AppKit windows.
+        XCTAssertTrue(primaryBrowserWindow.isVisible)
+        XCTAssertTrue(primaryBrowserWindow.canBecomeMain)
+        XCTAssertNil(primaryBrowserWindow.attachedSheet)
+
+        XCTAssertTrue(secondaryBrowserWindow.isVisible)
+        XCTAssertTrue(secondaryBrowserWindow.canBecomeMain)
+        XCTAssertNil(secondaryBrowserWindow.attachedSheet)
+
+        XCTAssertFalse(hiddenBrowserWindow.isVisible)
+        XCTAssertTrue(hiddenBrowserWindow.canBecomeMain)
+
+        XCTAssertTrue(borderlessPanel.isVisible)
+        XCTAssertFalse(borderlessPanel.canBecomeMain)
+
+        XCTAssertTrue(busySheetWindow.isVisible)
+        XCTAssertTrue(busySheetWindow.canBecomeMain)
+        XCTAssertNotNil(busySheetWindow.attachedSheet)
+
+        // 1. Host window resolution rules: keyWindow -> mainWindow -> first eligible window -> nil.
+        XCTAssertTrue(
+            FilePanelHostResolution.resolveSheetHostWindow(
+                keyWindow: primaryBrowserWindow,
+                mainWindow: secondaryBrowserWindow,
+                windows: [secondaryBrowserWindow, primaryBrowserWindow]
+            ) === primaryBrowserWindow
+        )
+        XCTAssertTrue(
+            FilePanelHostResolution.resolveSheetHostWindow(
+                keyWindow: borderlessPanel,
+                mainWindow: secondaryBrowserWindow,
+                windows: [borderlessPanel, primaryBrowserWindow, secondaryBrowserWindow]
+            ) === secondaryBrowserWindow
+        )
+        XCTAssertTrue(
+            FilePanelHostResolution.resolveSheetHostWindow(
+                keyWindow: borderlessPanel,
+                mainWindow: hiddenBrowserWindow,
+                windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow, primaryBrowserWindow]
+            ) === primaryBrowserWindow
+        )
+        XCTAssertTrue(
+            FilePanelHostResolution.resolveSheetHostWindow(
+                keyWindow: busySheetWindow,
+                mainWindow: nil,
+                windows: [busySheetWindow, secondaryBrowserWindow]
+            ) === secondaryBrowserWindow
+        )
+        XCTAssertNil(
+            FilePanelHostResolution.resolveSheetHostWindow(
+                keyWindow: borderlessPanel,
+                mainWindow: hiddenBrowserWindow,
+                windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow]
+            )
+        )
+
+        // 2. Non-test `.isolatedProfile` runtime exercises full panel setup & host-window sheet path
+        //    deterministically through the injected presenter without displaying a real OS dialog.
+        let isolatedRuntime = RuntimeEnvironment(
+            mode: .isolatedProfile(sessionID: UUID()),
+            identity: .expected
+        )
+        XCTAssertFalse(isolatedRuntime.isRunningTests)
+
+        let expectedSaveURL = URL(fileURLWithPath: "/tmp/sequoia-sheet-save.txt")
+        let saveRecorder = SavePanelPresentationRecorder()
+        let sheetSaveChooser = SystemDownloadDestinationChooser(
+            runtime: isolatedRuntime,
+            hostWindowProvider: {
+                FilePanelHostResolution.resolveSheetHostWindow(
+                    keyWindow: borderlessPanel,
+                    mainWindow: hiddenBrowserWindow,
+                    windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow, primaryBrowserWindow]
+                )
+            },
+            presenter: { panel, hostWindow in
+                saveRecorder.callCount += 1
+                saveRecorder.hostWindow = hostWindow
+                saveRecorder.nameFieldStringValue = panel.nameFieldStringValue
+                saveRecorder.canCreateDirectories = panel.canCreateDirectories
+                saveRecorder.isExtensionHidden = panel.isExtensionHidden
+                saveRecorder.message = panel.message
+                return expectedSaveURL
+            }
+        )
+
+        let normalSaveResult = await sheetSaveChooser.chooseDestination(
+            suggestedFilename: "../evil.txt",
+            isPrivate: false
+        )
+        XCTAssertEqual(normalSaveResult, expectedSaveURL)
+        XCTAssertEqual(saveRecorder.callCount, 1)
+        XCTAssertTrue(saveRecorder.hostWindow === primaryBrowserWindow)
+        XCTAssertEqual(saveRecorder.nameFieldStringValue, "evil.txt")
+        XCTAssertEqual(saveRecorder.canCreateDirectories, true)
+        XCTAssertEqual(saveRecorder.isExtensionHidden, false)
+        XCTAssertTrue((saveRecorder.message ?? "").isEmpty)
+
+        let privateSaveResult = await sheetSaveChooser.chooseDestination(
+            suggestedFilename: "../../secret\u{202E}gpj.txt",
+            isPrivate: true
+        )
+        XCTAssertEqual(privateSaveResult, expectedSaveURL)
+        XCTAssertEqual(saveRecorder.callCount, 2)
+        XCTAssertTrue(saveRecorder.hostWindow === primaryBrowserWindow)
+        XCTAssertEqual(saveRecorder.nameFieldStringValue, "secretgpj.txt")
+        XCTAssertEqual(
+            saveRecorder.message,
+            "Private browsing: saved files remain on disk after closing this session."
+        )
+
+        // Upload panel sheet mode: receives exact eligible NSWindow and applies selection flags.
+        let expectedUploadURL = URL(fileURLWithPath: "/tmp/sequoia-sheet-upload.txt")
+        let openRecorder = OpenPanelPresentationRecorder()
+        let sheetUploadChooser = SystemFileUploadChooser(
+            runtime: isolatedRuntime,
+            hostWindowProvider: {
+                FilePanelHostResolution.resolveSheetHostWindow(
+                    keyWindow: borderlessPanel,
+                    mainWindow: hiddenBrowserWindow,
+                    windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow, primaryBrowserWindow]
+                )
+            },
+            presenter: { panel, hostWindow in
+                openRecorder.callCount += 1
+                openRecorder.hostWindow = hostWindow
+                openRecorder.allowsMultipleSelection = panel.allowsMultipleSelection
+                openRecorder.canChooseDirectories = panel.canChooseDirectories
+                openRecorder.canChooseFiles = panel.canChooseFiles
+                openRecorder.resolvesAliases = panel.resolvesAliases
+                return [expectedUploadURL]
+            }
+        )
+
+        let multiDirUpload = await sheetUploadChooser.chooseFiles(
+            allowsMultipleSelection: true,
+            allowsDirectories: true
+        )
+        XCTAssertEqual(multiDirUpload, [expectedUploadURL])
+        XCTAssertEqual(openRecorder.callCount, 1)
+        XCTAssertTrue(openRecorder.hostWindow === primaryBrowserWindow)
+        XCTAssertEqual(openRecorder.allowsMultipleSelection, true)
+        XCTAssertEqual(openRecorder.canChooseDirectories, true)
+        XCTAssertEqual(openRecorder.canChooseFiles, true)
+        XCTAssertEqual(openRecorder.resolvesAliases, true)
+
+        let singleFileUpload = await sheetUploadChooser.chooseFiles(
+            allowsMultipleSelection: false,
+            allowsDirectories: false
+        )
+        XCTAssertEqual(singleFileUpload, [expectedUploadURL])
+        XCTAssertEqual(openRecorder.callCount, 2)
+        XCTAssertTrue(openRecorder.hostWindow === primaryBrowserWindow)
+        XCTAssertEqual(openRecorder.allowsMultipleSelection, false)
+        XCTAssertEqual(openRecorder.canChooseDirectories, false)
+        XCTAssertEqual(openRecorder.canChooseFiles, true)
+        XCTAssertEqual(openRecorder.resolvesAliases, true)
+
+        // 3. Fallback mode when NO eligible window exists: presenter receives `nil` host window.
+        let fallbackSaveRecorder = SavePanelPresentationRecorder()
+        let fallbackSaveChooser = SystemDownloadDestinationChooser(
+            runtime: isolatedRuntime,
+            hostWindowProvider: {
+                FilePanelHostResolution.resolveSheetHostWindow(
+                    keyWindow: borderlessPanel,
+                    mainWindow: hiddenBrowserWindow,
+                    windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow]
+                )
+            },
+            presenter: { panel, hostWindow in
+                fallbackSaveRecorder.callCount += 1
+                fallbackSaveRecorder.hostWindow = hostWindow
+                fallbackSaveRecorder.nameFieldStringValue = panel.nameFieldStringValue
+                return expectedSaveURL
+            }
+        )
+        let fallbackSaveResult = await fallbackSaveChooser.chooseDestination(
+            suggestedFilename: "fallback.pdf",
+            isPrivate: false
+        )
+        XCTAssertEqual(fallbackSaveResult, expectedSaveURL)
+        XCTAssertEqual(fallbackSaveRecorder.callCount, 1)
+        XCTAssertNil(fallbackSaveRecorder.hostWindow)
+        XCTAssertEqual(fallbackSaveRecorder.nameFieldStringValue, "fallback.pdf")
+
+        let fallbackOpenRecorder = OpenPanelPresentationRecorder()
+        let fallbackUploadChooser = SystemFileUploadChooser(
+            runtime: isolatedRuntime,
+            hostWindowProvider: {
+                FilePanelHostResolution.resolveSheetHostWindow(
+                    keyWindow: borderlessPanel,
+                    mainWindow: hiddenBrowserWindow,
+                    windows: [borderlessPanel, hiddenBrowserWindow, busySheetWindow]
+                )
+            },
+            presenter: { _, hostWindow in
+                fallbackOpenRecorder.callCount += 1
+                fallbackOpenRecorder.hostWindow = hostWindow
+                return [expectedUploadURL]
+            }
+        )
+        let fallbackUploadResult = await fallbackUploadChooser.chooseFiles(
+            allowsMultipleSelection: false,
+            allowsDirectories: false
+        )
+        XCTAssertEqual(fallbackUploadResult, [expectedUploadURL])
+        XCTAssertEqual(fallbackOpenRecorder.callCount, 1)
+        XCTAssertNil(fallbackOpenRecorder.hostWindow)
+
+        // 4. `.hostedTest` runtime guard: returns `nil` immediately without invoking any presenter.
+        let hostedTestRuntime = RuntimeEnvironment(
+            mode: .hostedTest(sessionID: UUID()),
+            identity: .expected
+        )
+        XCTAssertTrue(hostedTestRuntime.isRunningTests)
+
+        let guardedSaveRecorder = SavePanelPresentationRecorder()
+        let guardedSaveChooser = SystemDownloadDestinationChooser(
+            runtime: hostedTestRuntime,
+            hostWindowProvider: { primaryBrowserWindow },
+            presenter: { _, hostWindow in
+                guardedSaveRecorder.callCount += 1
+                guardedSaveRecorder.hostWindow = hostWindow
+                return expectedSaveURL
+            }
+        )
+        let guardedSaveResult = await guardedSaveChooser.chooseDestination(
+            suggestedFilename: "blocked.txt",
+            isPrivate: false
+        )
+        XCTAssertNil(guardedSaveResult)
+        XCTAssertEqual(guardedSaveRecorder.callCount, 0)
+
+        let guardedOpenRecorder = OpenPanelPresentationRecorder()
+        let guardedUploadChooser = SystemFileUploadChooser(
+            runtime: hostedTestRuntime,
+            hostWindowProvider: { primaryBrowserWindow },
+            presenter: { _, hostWindow in
+                guardedOpenRecorder.callCount += 1
+                guardedOpenRecorder.hostWindow = hostWindow
+                return [expectedUploadURL]
+            }
+        )
+        let guardedUploadResult = await guardedUploadChooser.chooseFiles(
+            allowsMultipleSelection: true,
+            allowsDirectories: true
+        )
+        XCTAssertNil(guardedUploadResult)
+        XCTAssertEqual(guardedOpenRecorder.callCount, 0)
     }
 }
