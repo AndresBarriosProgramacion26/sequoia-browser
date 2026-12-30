@@ -389,15 +389,10 @@ final class Phase4ShieldAndSpacesUITests: XCTestCase {
     }
 
     func testSpaceManagementPopoverRendersInLightAndDarkModesWithSingleAndMultipleSpaces() {
-        let multiEngine = makeIsolatedTestEngine()
-        let singleSpace = BrowserSpace(
-            id: UUID(),
-            name: "Only Space",
-            dotColorHexDark: SpaceColorPreset.allPresets[0].darkHex,
-            dotColorHexLight: SpaceColorPreset.allPresets[0].lightHex,
-            sortOrder: 0
-        )
-        let singleEngine = makeIsolatedTestEngine(spaces: [singleSpace])
+        let multiEngine = makeIsolatedTestEngine(spaces: BrowserSpace.makeMultiSpaceDisposableTestSeeds())
+        XCTAssertEqual(multiEngine.spaces.count, 3)
+        let singleEngine = makeIsolatedTestEngine(spaces: BrowserSpace.makeDisposableTestSeeds())
+        XCTAssertEqual(singleEngine.spaces.count, 1)
 
         let size = CGSize(width: 300, height: 320)
         for engine in [multiEngine, singleEngine] {

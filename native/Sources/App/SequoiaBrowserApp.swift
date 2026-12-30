@@ -557,7 +557,7 @@ private struct SequoiaBrowserCommands: Commands {
             }
         }
 
-        CommandMenu("View") {
+        CommandGroup(before: .sidebar) {
             Button(engine.settings.sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar") {
                 engine.toggleSidebarCollapsed()
             }
@@ -572,6 +572,10 @@ private struct SequoiaBrowserCommands: Commands {
             }
             .keyboardShortcut("m", modifiers: [.command, .shift])
 
+            Divider()
+        }
+
+        CommandGroup(after: .toolbar) {
             Divider()
 
             Button("Zoom In") {

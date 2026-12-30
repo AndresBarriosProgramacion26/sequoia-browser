@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class Phase51FloatingVideoEngineTests: XCTestCase {
-    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
 
     private var registriesToCleanup: [WebViewRegistry] = []

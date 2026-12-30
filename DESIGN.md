@@ -83,6 +83,13 @@ All touched chrome, status/recovery banners, floating video HUDs, permission pro
 - **Floating Video Overlay (`FloatingVideoOverlayView`):** Default width `320 pt`, min width `240 pt`, max width `640 pt` (clamped to `45%` of available viewport width), viewport edge margin `16 pt`, HUD control button hit targets `>= 24 × 24 pt` (preferred `28 × 28 pt`), corner radius derived from `CornerRadiusID`.
 - **Status & Recovery Banners (`BrowserShellView`):** Consistent max width, token padding (`sm`/`md`), continuous `CornerRadiusID` shapes, and accessible close/recovery buttons.
 
+### 4.5 Scoped Chrome & Start Page Polish Tokens (`SequoiaChromePolishTokens`)
+
+Phase 6.3 adds scoped visual polish constants to `SequoiaDesignTokens.swift` while keeping every existing global token, palette, radius, vibrancy material, and layout metric unchanged:
+- **Start Page Composition:** `startPageContentMaxWidth = 580 pt`, `startPageSearchBarHeight = 46 pt`, `startPageHeaderLogoSize = 44 pt`, `startPageClockOffLogoSize = 38 pt`, `startPageClockFontSize = 34 pt`, `startPageFavoriteBadgeSize = 40 pt`, `startPageFavoriteGlyphSize = 15.5 pt`, `startPageAmbientGlowOpacity(isDark:)` (`0.05` dark / `0.035` light, disabled under Reduce Transparency or Increase Contrast).
+- **Chrome Surface Hierarchy & Grouping:** `chromeGroupDividerWidth = 1 pt`, `chromeGroupDividerHeight = 14 pt`, `chromeTabSeparatorHeight = 14 pt`, `chromeActiveTabFill(isDark:)` (`white@11.5%` dark / `white@92%` light), `chromeActiveTabBorder(isDark:increasedContrast:)` (`white@15%/30%` dark / `black@10%/24%` light), and `chromeHoverTabFill(isDark:)` (`white@5.5%` dark / `black@4.5%` light).
+- **Expanded Vertical Sidebar Dock:** Top navigation and address bar lead directly into Pinned Tabs and Scrollable Open Tabs; below a single hairline, the Spaces & Settings strip sits immediately beneath the tabs it switches, with the `SidebarMiniPlayerView` (`32 × 32 pt` artwork, `26 × 26 pt` play/pause control, inset `2.5 pt` continuous capsule progress track) anchored flush at the base of the `216 pt` sidebar.
+
 ---
 
 ## 5. Motion, Accessibility & Keyboard Focus

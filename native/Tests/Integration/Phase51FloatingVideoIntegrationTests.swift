@@ -183,7 +183,7 @@ private struct Phase51ShellTestHostView: View {
 
 @MainActor
 final class Phase51FloatingVideoIntegrationTests: XCTestCase {
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
     private static var cachedLandscapeMP4: Data?
     private static var cachedPortraitMP4: Data?

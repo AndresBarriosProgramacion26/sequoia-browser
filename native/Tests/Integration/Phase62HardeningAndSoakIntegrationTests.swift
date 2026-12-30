@@ -407,7 +407,7 @@ private struct Phase62ShellTestHostView: View {
 
 @MainActor
 final class Phase62HardeningAndSoakIntegrationTests: XCTestCase {
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
     private static var cachedVideoOnlyMP4: Data?
     private static var cachedBrightAVMP4: Data?
@@ -1349,7 +1349,7 @@ final class Phase62HardeningAndSoakIntegrationTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let profileKey = "a124-\(UUID().uuidString.prefix(12))"
 
-        let stableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let stableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let spaceAID = stableSpaces[0].id
         let spaceBID = stableSpaces[1].id
         for sp in stableSpaces where !disposableSpaceIDs.contains(sp.id) {

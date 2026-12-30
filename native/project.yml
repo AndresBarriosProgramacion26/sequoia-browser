@@ -21,6 +21,11 @@ targets:
     sources:
       - path: Sources
       - path: Resources
+        excludes:
+          - StartPageWallpapers/**
+        buildPhase: resources
+      - path: Resources/StartPageWallpapers
+        type: folder
         buildPhase: resources
     settings:
       base:

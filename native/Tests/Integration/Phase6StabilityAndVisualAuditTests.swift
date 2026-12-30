@@ -212,7 +212,7 @@ private struct Phase6AllFivePalettesShowcaseView: View {
 @MainActor
 final class Phase6StabilityAndVisualAuditTests: XCTestCase {
     private var fixtures: FixtureEnvironment?
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
 
     private var testWindows: [NSWindow] = []

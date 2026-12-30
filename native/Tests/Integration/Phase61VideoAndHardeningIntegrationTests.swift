@@ -602,7 +602,7 @@ private struct Phase61ShellTestHostView: View {
 
 @MainActor
 final class Phase61VideoAndHardeningIntegrationTests: XCTestCase {
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
     private static var cachedMovingLandscapeMP4: Data?
     private static var cachedMovingPortraitMP4: Data?

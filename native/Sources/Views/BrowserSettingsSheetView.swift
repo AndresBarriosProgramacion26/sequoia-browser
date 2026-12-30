@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public enum SettingsAuditSection: Sendable, Equatable {
@@ -12,6 +13,7 @@ public enum SettingsAuditSection: Sendable, Equatable {
 public struct BrowserSettingsSheetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let engine: BrowserEngine
     public let isDark: Bool
@@ -46,6 +48,7 @@ public struct BrowserSettingsSheetView: View {
     private var accentColor: Color { palette.accent(isDark: isDark) }
     private var accentSoft: Color { palette.accentSoft(isDark: isDark) }
     private var accentForeground: Color { palette.accentForeground(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
 
     public var body: some View {
         let dialogShape = RoundedRectangle(cornerRadius: radius.dialogCornerRadius, style: .continuous)
@@ -98,6 +101,12 @@ public struct BrowserSettingsSheetView: View {
                                 .frame(height: 1)
 
                             behaviorAndAppearanceSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            startPageSection
 
                             Rectangle()
                                 .fill(theme.subtleDivider.color)
@@ -455,22 +464,211 @@ public struct BrowserSettingsSheetView: View {
                     engine.updateSettings { $0.theme = preference }
                 }
             }
+        }
+    }
 
-            HStack {
-                Text("Start Page Clock")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(theme.textPrimary.opacity(0.9))
+    // MARK: - Start Page Section (Template, Wallpaper, Clock, Search Bar, Privacy Report)
 
-                Spacer()
+    private var startPageSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. Start Page Template (4 selectable rows with color dot & displayName)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Start Page Template")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                    Spacer()
+                    Text(settings.startPageTemplateID.displayName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                }
 
-                sequoiaToggleSwitch(
+                VStack(spacing: 6) {
+                    ForEach(StartPageTemplateID.allCases) { template in
+                        startPageTemplateRow(for: template)
+                    }
+                }
+            }
+
+            // 2. Start Page Wallpaper (4 visual thumbnail swatches)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Start Page Wallpaper")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+                    Spacer()
+                    Text(settings.startPageWallpaperID.displayName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(StartPageWallpaperID.allCases) { wallpaper in
+                        startPageWallpaperSwatch(for: wallpaper)
+                    }
+                }
+            }
+
+            // 3. Start Page Visibility Toggles
+            VStack(spacing: 10) {
+                startPageToggleRow(
+                    title: "Start Page Clock",
                     isOn: settings.showStartClock,
-                    label: "Start Page Clock",
                     accessibilityID: "sequoia.settings.startClockToggle"
                 ) {
                     engine.updateSettings { $0.showStartClock.toggle() }
                 }
+
+                startPageToggleRow(
+                    title: "Start Page Search Bar",
+                    isOn: settings.showStartSearchBar,
+                    accessibilityID: "sequoia.settings.startSearchBarToggle"
+                ) {
+                    engine.updateSettings { $0.showStartSearchBar.toggle() }
+                }
+
+                startPageToggleRow(
+                    title: "Start Page Privacy Report",
+                    isOn: settings.showStartPrivacyReport,
+                    accessibilityID: "sequoia.settings.startPrivacyReportToggle"
+                ) {
+                    engine.updateSettings { $0.showStartPrivacyReport.toggle() }
+                }
             }
+        }
+    }
+
+    private func startPageTemplateRow(for template: StartPageTemplateID) -> some View {
+        let isSelected = settings.startPageTemplateID == template
+        let dotColor = Color(hex: template.dotColorHex)
+
+        return Button {
+            engine.applyStartPageTemplate(template)
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+
+                Text(template.displayName)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(dotColor)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                radius.innerShape.fill(
+                    isSelected
+                        ? accentSoft
+                        : (isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.025))
+                )
+            )
+            .overlay(
+                radius.innerShape.strokeBorder(
+                    isSelected
+                        ? (isHighContrast ? theme.textPrimary.opacity(0.55) : theme.controlActiveBorder.color)
+                        : theme.cardBorder.color,
+                    lineWidth: isSelected && isHighContrast ? 1.5 : 1
+                )
+            )
+            .contentShape(radius.innerShape)
+        }
+        .buttonStyle(.plain)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isSelected)
+        .help("\(template.displayName) — \(template.subtitle)")
+        .accessibilityLabel("\(template.displayName) start page template")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityIdentifier("sequoia.settings.startTemplate.\(template.rawValue)")
+    }
+
+    private func startPageWallpaperSwatch(for wallpaper: StartPageWallpaperID) -> some View {
+        let isSelected = settings.startPageWallpaperID == wallpaper
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return Button {
+            engine.applyStartPageWallpaper(wallpaper)
+        } label: {
+            ZStack {
+                if let thumb = StartPageWallpaperCache.shared.thumbnail(for: wallpaper) {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(height: 44)
+                        .clipped()
+                } else {
+                    LinearGradient(
+                        colors: [
+                            Color(hex: wallpaper.fallbackTopHex),
+                            Color(hex: wallpaper.fallbackBottomHex),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 44)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSelected
+                        ? Color.white
+                        : (isHighContrast ? theme.textPrimary.opacity(0.35) : theme.cardBorder.color),
+                    lineWidth: isSelected ? 2 : 1
+                )
+            )
+            .overlay(
+                shape
+                    .stroke(
+                        isSelected ? Color(hex: wallpaper.accentHex) : Color.clear,
+                        lineWidth: isHighContrast ? 2.5 : 2
+                    )
+                    .padding(-2)
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isSelected)
+        .help(wallpaper.displayName)
+        .accessibilityLabel("\(wallpaper.displayName) wallpaper")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityIdentifier("sequoia.settings.startWallpaper.\(wallpaper.rawValue)")
+    }
+
+    private func startPageToggleRow(
+        title: String,
+        isOn: Bool,
+        accessibilityID: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.textPrimary.opacity(0.9))
+
+            Spacer()
+
+            sequoiaToggleSwitch(
+                isOn: isOn,
+                label: title,
+                accessibilityID: accessibilityID,
+                action: action
+            )
         }
     }
 

@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 public struct VerticalSidebarChromeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let engine: BrowserEngine
     public let isDark: Bool
@@ -53,6 +54,7 @@ public struct VerticalSidebarChromeView: View {
     private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
     private var accentColor: Color { palette.accent(isDark: isDark) }
     private var accentSoft: Color { palette.accentSoft(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
 
     private var pinnedTabs: [BrowserTab] {
         engine.activeVisibleTabs.filter(\.isPinned)
@@ -90,15 +92,6 @@ public struct VerticalSidebarChromeView: View {
                 engine.toggleSidebarCollapsed()
             }
 
-            BrandLogoView(
-                logoID: settings.logoID,
-                paletteID: settings.paletteID,
-                isDark: isDark,
-                variant: .mono,
-                size: 15,
-                monoColor: theme.textSecondary
-            )
-
             Spacer(minLength: 8)
 
             AddressBarView(
@@ -112,7 +105,9 @@ public struct VerticalSidebarChromeView: View {
 
             Spacer(minLength: 8)
 
+            // Purpose-grouped trailing utility controls
             HStack(spacing: 3) {
+                // Group A: Session / Downloads
                 if activeTab.isPrivate {
                     PrivateModePillView(
                         isDark: isDark,
@@ -133,13 +128,7 @@ public struct VerticalSidebarChromeView: View {
                     )
                 }
 
-                SpaceManagementTriggerButton(
-                    engine: engine,
-                    isDark: isDark,
-                    showSpaceDotOnly: true,
-                    arrowEdge: .bottom
-                )
-
+                // Group B: Tab Creation
                 ChromeIconButton(
                     systemName: "plus",
                     size: 28,
@@ -164,20 +153,44 @@ public struct VerticalSidebarChromeView: View {
                     engine.openNewPrivateTab()
                 }
 
+                chromeGroupDivider
+
+                // Group C: Spaces
+                SpaceManagementTriggerButton(
+                    engine: engine,
+                    isDark: isDark,
+                    showSpaceDotOnly: true,
+                    arrowEdge: .bottom
+                )
+
+                chromeGroupDivider
+
+                // Group D: App Tools (Music + Settings)
                 if let musicController, let onOpenMusic {
-                    ChromeIconButton(
-                        systemName: "music.note",
-                        size: 28,
-                        iconSize: 13,
-                        isDark: isDark,
-                        tintOverride: musicController.isPlaying ? accentColor : nil,
-                        helpText: "Music Player (⇧⌘M)",
-                        accessibilityLabelText: musicController.isPlaying
-                            ? "Music Player, playing \(musicController.displayTitle)"
-                            : "Open Music Player",
-                        accessibilityID: "sequoia.collapsed.music",
-                        action: onOpenMusic
-                    )
+                    ZStack(alignment: .topTrailing) {
+                        ChromeIconButton(
+                            systemName: "music.note",
+                            size: 28,
+                            iconSize: 13,
+                            isDark: isDark,
+                            tintOverride: musicController.isPlaying ? accentColor : nil,
+                            helpText: "Music Player (⇧⌘M)",
+                            accessibilityLabelText: musicController.isPlaying
+                                ? "Music Player, playing \(musicController.displayTitle)"
+                                : "Open Music Player",
+                            accessibilityID: "sequoia.collapsed.music",
+                            action: onOpenMusic
+                        )
+
+                        if musicController.isPlaying && !musicController.isMuted {
+                            Circle()
+                                .fill(accentColor)
+                                .frame(width: 4.5, height: 4.5)
+                                .padding(4)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
 
                 ChromeIconButton(
@@ -300,7 +313,14 @@ public struct VerticalSidebarChromeView: View {
                 focusRequestID: focusRequestID,
                 onOpenCommandBar: onOpenCommandBar
             )
-            .padding(.top, 12)
+            .padding(.top, 10)
+
+            // Crisp hairline separating top navigation/address bar from browsing workspace
+            Rectangle()
+                .fill(theme.subtleDivider.color)
+                .frame(height: 1)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
             // Adaptive Pinned Tabs Grid (1-col, 2-col, or 3-col)
             if !pinnedTabs.isEmpty {
@@ -314,14 +334,12 @@ public struct VerticalSidebarChromeView: View {
                         pinnedTabTile(tab)
                     }
                 }
-                .padding(.top, 12)
-            }
 
-            // Hairline divider (my-2.5)
-            Rectangle()
-                .fill(theme.subtleDivider.color)
-                .frame(height: 1)
-                .padding(.vertical, 10)
+                Rectangle()
+                    .fill(theme.subtleDivider.color)
+                    .frame(height: 1)
+                    .padding(.vertical, 8)
+            }
 
             // Scrollable Open Tabs List + New Tab row
             ScrollView(.vertical, showsIndicators: false) {
@@ -381,7 +399,7 @@ public struct VerticalSidebarChromeView: View {
                     .frame(height: 30)
                     .background(
                         radius.innerShape
-                            .fill(isNewTabHovered ? theme.controlFill.color : Color.clear)
+                            .fill(isNewTabHovered ? SequoiaChromePolishTokens.chromeHoverTabFill(isDark: isDark) : Color.clear)
                     )
                     .padding(.top, 4)
                     .onHover { isNewTabHovered = $0 }
@@ -390,18 +408,7 @@ public struct VerticalSidebarChromeView: View {
             }
             .frame(maxHeight: .infinity)
 
-            // Frosted Mini Music Player directly above the Space/Settings footer hairline (ui-dark-vertical-sidebar.png)
-            if let musicController, let onOpenMusic {
-                SidebarMiniPlayerView(
-                    music: musicController,
-                    settings: settings,
-                    isDark: isDark,
-                    onOpenPlayer: onOpenMusic
-                )
-                .padding(.top, 8)
-            }
-
-            // Clean bottom bar matching ui-dark-vertical-sidebar.png: 15pt mono brand mark + active Space name | 3 Space dots + Settings
+            // Unified Bottom Dock (Placement B): Single hairline -> Spaces & Settings strip -> Grounded Mini-Player
             Rectangle()
                 .fill(theme.subtleDivider.color)
                 .frame(height: 1)
@@ -467,7 +474,7 @@ public struct VerticalSidebarChromeView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 4) {
-                    Group {
+                    if engine.spaces.count > 1 {
                         if engine.spaces.count > 4 {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 sidebarSpaceDots
@@ -480,7 +487,7 @@ public struct VerticalSidebarChromeView: View {
 
                     ChromeIconButton(
                         systemName: "gearshape",
-                        size: 22,
+                        size: 24,
                         iconSize: 12,
                         isDark: isDark,
                         helpText: "Settings (⌘,)",
@@ -491,7 +498,17 @@ public struct VerticalSidebarChromeView: View {
                 }
             }
             .padding(.horizontal, 2)
-            .padding(.top, 10)
+            .padding(.top, 8)
+            .padding(.bottom, (musicController != nil && onOpenMusic != nil) ? 6 : 0)
+
+            if let musicController, let onOpenMusic {
+                SidebarMiniPlayerView(
+                    music: musicController,
+                    settings: settings,
+                    isDark: isDark,
+                    onOpenPlayer: onOpenMusic
+                )
+            }
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 10)
@@ -518,6 +535,17 @@ public struct VerticalSidebarChromeView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Browser sidebar")
         .accessibilityIdentifier("sequoia.chrome.sidebarExpanded")
+    }
+
+    private var chromeGroupDivider: some View {
+        Rectangle()
+            .fill(theme.subtleDivider.color)
+            .frame(
+                width: SequoiaChromePolishTokens.chromeGroupDividerWidth,
+                height: SequoiaChromePolishTokens.chromeGroupDividerHeight
+            )
+            .padding(.horizontal, 2)
+            .accessibilityHidden(true)
     }
 
     private var sidebarSpaceDots: some View {
@@ -548,6 +576,13 @@ public struct VerticalSidebarChromeView: View {
     private func pinnedTabTile(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == engine.activeTabID
         let isHovered = hoveredTabID == tab.id
+        let tileFill: Color = isActive
+            ? SequoiaChromePolishTokens.chromeActiveTabFill(isDark: isDark)
+            : (isHovered ? SequoiaChromePolishTokens.chromeHoverTabFill(isDark: isDark) : theme.cardFill.color)
+        let activeBorder: Color = settings.paletteID == .monochrome
+            ? SequoiaChromePolishTokens.chromeActiveTabBorder(isDark: isDark, increasedContrast: isHighContrast)
+            : accentColor.opacity(isDark ? (isHighContrast ? 0.55 : 0.34) : (isHighContrast ? 0.50 : 0.32))
+        let tileBorder: Color = isActive ? activeBorder : theme.cardBorder.color
 
         return ZStack(alignment: .topTrailing) {
             Button {
@@ -558,22 +593,17 @@ public struct VerticalSidebarChromeView: View {
                     logoID: settings.logoID,
                     paletteID: settings.paletteID,
                     isDark: isDark,
-                    size: 15
+                    size: 15,
+                    faviconCache: engine.faviconCache
                 )
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
-                .background(
-                    radius.innerShape.fill(
-                        isActive
-                            ? accentSoft
-                            : (isHovered ? theme.controlHoverFill.color : theme.cardFill.color)
-                    )
-                )
-                .overlay(
-                    radius.innerShape.strokeBorder(
-                        isActive ? theme.controlActiveBorder.color : theme.cardBorder.color,
-                        lineWidth: 1
-                    )
+                .background(radius.innerShape.fill(tileFill))
+                .overlay(radius.innerShape.strokeBorder(tileBorder, lineWidth: 1))
+                .shadow(
+                    color: isActive && !isDark ? Color.black.opacity(0.05) : Color.clear,
+                    radius: 1.5,
+                    y: 0.5
                 )
                 .contentShape(radius.innerShape)
             }
@@ -647,7 +677,8 @@ public struct VerticalSidebarChromeView: View {
                         logoID: settings.logoID,
                         paletteID: settings.paletteID,
                         isDark: isDark,
-                        size: 13.5
+                        size: 13.5,
+                        faviconCache: engine.faviconCache
                     )
 
                     Text(tab.title)
@@ -725,10 +756,36 @@ public struct VerticalSidebarChromeView: View {
         .background(
             radius.innerShape.fill(
                 isActive
-                    ? accentSoft
-                    : (isHovered ? theme.controlFill.color : Color.clear)
+                    ? SequoiaChromePolishTokens.chromeActiveTabFill(isDark: isDark)
+                    : (isHovered ? SequoiaChromePolishTokens.chromeHoverTabFill(isDark: isDark) : Color.clear)
             )
         )
+        .overlay(
+            radius.innerShape.strokeBorder(
+                isActive
+                    ? SequoiaChromePolishTokens.chromeActiveTabBorder(
+                        isDark: isDark,
+                        increasedContrast: isHighContrast
+                    )
+                    : Color.clear,
+                lineWidth: 1
+            )
+        )
+        .shadow(
+            color: isActive && !isDark ? Color.black.opacity(0.05) : Color.clear,
+            radius: 1.5,
+            y: 0.5
+        )
+        .overlay(alignment: .leading) {
+            if isActive {
+                Capsule()
+                    .fill(accentColor.opacity(0.88))
+                    .frame(width: 2.5, height: 14)
+                    .padding(.leading, 2.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .onHover { hovering in
             hoveredTabID = hovering ? tab.id : nil
         }

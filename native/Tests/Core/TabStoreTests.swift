@@ -5,13 +5,15 @@ import XCTest
 @MainActor
 final class TabStoreTests: XCTestCase {
     func testDefaultSeedSpacesPreserveDeterministicUUIDs() {
+        XCTAssertEqual(BrowserSpace.defaultSeeds.count, 1)
+        XCTAssertEqual(BrowserSpace.makeDisposableTestSeeds().count, 1)
+        XCTAssertEqual(BrowserSpace.makeMultiSpaceDisposableTestSeeds().count, 3)
+
         let store = TabStore()
         XCTAssertEqual(store.spaces.map(\.id), [
             BrowserSpace.engineeringID,
-            BrowserSpace.designID,
-            BrowserSpace.readingID,
         ])
-        XCTAssertEqual(store.spaces.map(\.name), ["Engineering", "Design", "Reading"])
+        XCTAssertEqual(store.spaces.map(\.name), ["Engineering"])
         XCTAssertEqual(store.activeSpaceID, BrowserSpace.engineeringID)
         XCTAssertEqual(store.activeVisibleTabs.count, 1)
         XCTAssertTrue(store.activeTab.isStartPage)
@@ -119,13 +121,16 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testReorderingAcrossSpacesIsRejected() {
-        let store = TabStore()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let store = TabStore(spaces: spaces)
         let engTab = store.openNewTab(
-            in: .space(BrowserSpace.engineeringID),
+            in: .space(engSpace),
             url: URL(string: "https://example.org/eng")!
         )
         let designTab = store.openNewTab(
-            in: .space(BrowserSpace.designID),
+            in: .space(designSpace),
             url: URL(string: "https://example.org/design")!
         )
 
@@ -165,30 +170,33 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testSpaceSwitchingRecallsSelectedTabAndCreatesStartPageIfEmpty() {
-        let store = TabStore()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
+        let engSpace = spaces[0].id
+        let designSpace = spaces[1].id
+        let store = TabStore(spaces: spaces)
         let engSecond = store.openNewTab(
-            in: .space(BrowserSpace.engineeringID),
+            in: .space(engSpace),
             url: URL(string: "https://example.org/eng-second")!
         )
         XCTAssertEqual(store.activeTabID, engSecond.id)
 
         // Switching to Design (which starts empty) spawns a Start Page tab.
-        let designInitial = store.selectSpace(id: BrowserSpace.designID)
+        let designInitial = store.selectSpace(id: designSpace)
         XCTAssertNotNil(designInitial)
-        XCTAssertEqual(store.activeSpaceID, BrowserSpace.designID)
+        XCTAssertEqual(store.activeSpaceID, designSpace)
         XCTAssertTrue(store.activeTab.isStartPage)
 
         let designWork = store.openNewTab(
-            in: .space(BrowserSpace.designID),
+            in: .space(designSpace),
             url: URL(string: "https://example.org/design-work")!
         )
 
         // Switching back to Engineering remembers `engSecond`.
-        store.selectSpace(id: BrowserSpace.engineeringID)
+        store.selectSpace(id: engSpace)
         XCTAssertEqual(store.activeTabID, engSecond.id)
 
         // Switching back to Design remembers `designWork`.
-        store.selectSpace(id: BrowserSpace.designID)
+        store.selectSpace(id: designSpace)
         XCTAssertEqual(store.activeTabID, designWork.id)
     }
 
@@ -278,7 +286,7 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testExplicitSharedPinSyncsLazyMirrorsAcrossSpacesAndUnshareCleansUp() {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let store = TabStore(spaces: spaces)
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
@@ -348,7 +356,7 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testA78ClearClosedTabsRespectsSingleSpaceAndAllSpacesScope() {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let spaceA = spaces[0].id
         let spaceB = spaces[1].id
         let spaceC = spaces[2].id
@@ -466,7 +474,7 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testA82InitWithClosedTabsPreservesValidBoundedStacksAndDropsUnknownSpaces() {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let spaceA = spaces[0].id
         let spaceB = spaces[1].id
         let spaceC = spaces[2].id
@@ -521,7 +529,7 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testPhase4CreateAndRenameSpaceValidateNamesAndManageSelection() {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engSpace = spaces[0].id
         let store = TabStore(spaces: spaces)
 
@@ -586,7 +594,7 @@ final class TabStoreTests: XCTestCase {
     }
 
     func testPhase4DeleteSpaceProtectsLastSpaceSelectsDeterministicFallbackAndPreservesGlobalPins() {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let readingSpace = spaces[2].id

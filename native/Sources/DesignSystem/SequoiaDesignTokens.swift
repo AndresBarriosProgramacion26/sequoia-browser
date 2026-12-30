@@ -571,3 +571,36 @@ public enum SequoiaContrast {
         return (lighter + 0.05) / (darker + 0.05)
     }
 }
+
+// MARK: - Phase 6.3 Scoped Chrome & Start Page Polish Tokens
+
+public enum SequoiaChromePolishTokens {
+    public static let startPageContentMaxWidth: CGFloat = 580
+    public static let startPageSearchBarHeight: CGFloat = 46
+    public static let startPageHeaderLogoSize: CGFloat = 44
+    public static let startPageClockOffLogoSize: CGFloat = 38
+    public static let startPageClockFontSize: CGFloat = 34
+    public static let startPageFavoriteBadgeSize: CGFloat = 40
+    public static let startPageFavoriteGlyphSize: CGFloat = 15.5
+    public static let chromeGroupDividerWidth: CGFloat = 1
+    public static let chromeGroupDividerHeight: CGFloat = 14
+    public static let chromeTabSeparatorHeight: CGFloat = 14
+
+    public static func chromeActiveTabFill(isDark: Bool) -> Color {
+        isDark ? Color.white.opacity(0.115) : Color.white.opacity(0.92)
+    }
+
+    public static func chromeActiveTabBorder(isDark: Bool, increasedContrast: Bool = false) -> Color {
+        isDark
+            ? Color.white.opacity(increasedContrast ? 0.30 : 0.15)
+            : Color.black.opacity(increasedContrast ? 0.24 : 0.10)
+    }
+
+    public static func chromeHoverTabFill(isDark: Bool) -> Color {
+        isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.045)
+    }
+
+    public static func startPageAmbientGlowOpacity(isDark: Bool) -> Double {
+        isDark ? 0.05 : 0.035
+    }
+}

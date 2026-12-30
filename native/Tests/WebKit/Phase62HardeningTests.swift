@@ -67,7 +67,7 @@ private actor RecordingPhase62Storage: BrowserStorageManaging {
 
 @MainActor
 final class Phase62HardeningTests: XCTestCase {
-    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
 
     private var registriesToCleanup: [WebViewRegistry] = []
@@ -1856,5 +1856,107 @@ final class Phase62HardeningTests: XCTestCase {
 
         engine.closeActivePrivateSession()
         XCTAssertFalse(engine.isLiveWebMediaOwner(privateSnapshot), "A144: Closed private session must reject snapshots immediately")
+    }
+
+    // MARK: - Phase 6.4: Start Page Templates, 12-Slot Favorites & FaviconCacheStore Isolation
+
+    func testPhase64StartPageTemplates12SlotFavoritesAndFaviconCacheIsolation() async {
+        // 1. Default Spaces reduced from 3 to 1; multi-Space disposable factory provides 3 Spaces.
+        XCTAssertEqual(BrowserSpace.defaultSeeds.count, 1)
+        XCTAssertEqual(BrowserSpace.defaultSeeds.first?.id, BrowserSpace.engineeringID)
+        XCTAssertEqual(BrowserSpace.makeDisposableTestSeeds().count, 1)
+        XCTAssertEqual(BrowserSpace.makeMultiSpaceDisposableTestSeeds().count, 3)
+
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let spaces = Self.sharedDisposableSpaces
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry
+            )
+        )
+
+        // 2. Template & wallpaper helpers update settings cleanly without overwriting each other unexpectedly.
+        XCTAssertEqual(engine.settings.startPageTemplateID, .twilightClassic)
+        XCTAssertEqual(engine.settings.startPageWallpaperID, .twilightHorizon)
+
+        engine.applyStartPageTemplate(.sequoiaCanopyBento)
+        XCTAssertEqual(engine.settings.startPageTemplateID, .sequoiaCanopyBento)
+        XCTAssertEqual(engine.settings.startPageWallpaperID, .sequoiaCanopy)
+
+        engine.applyStartPageWallpaper(.midnightOcean)
+        XCTAssertEqual(engine.settings.startPageWallpaperID, .midnightOcean)
+        XCTAssertEqual(
+            engine.settings.startPageTemplateID,
+            .sequoiaCanopyBento,
+            "Applying a standalone wallpaper must preserve the selected Start Page template"
+        )
+
+        // 3. `addFavoriteShortcut` fills sequential empty slots up to 12 and rejects unsafe inputs cleanly.
+        XCTAssertEqual(engine.activeSpaceFavorites.count, FavoriteSlot.defaultSlotCount)
+        XCTAssertEqual(engine.activeSpaceFavorites.count, 12)
+        XCTAssertTrue(engine.activeSpaceFavorites.allSatisfy(\.isEmpty))
+
+        XCTAssertFalse(
+            engine.addFavoriteShortcut(title: "JS Exploit", url: "javascript:alert(1)"),
+            "Disallowed schemes must be rejected without occupying a favorite slot"
+        )
+        XCTAssertEqual(engine.lastRejectionNotice, .disallowedScheme("javascript"))
+        XCTAssertTrue(engine.activeSpaceFavorites.allSatisfy(\.isEmpty))
+
+        XCTAssertFalse(
+            engine.addFavoriteShortcut(title: "Credentials", url: "https://user:pass@example.org/secret"),
+            "Credential-bearing URLs must be rejected without occupying a favorite slot"
+        )
+        XCTAssertTrue(engine.activeSpaceFavorites.allSatisfy(\.isEmpty))
+
+        for slotIndex in 0..<FavoriteSlot.defaultSlotCount {
+            let added = engine.addFavoriteShortcut(
+                title: "Shortcut \(slotIndex + 1)",
+                url: "https://site\(slotIndex + 1).example.test/"
+            )
+            XCTAssertTrue(added, "Expected empty slot \(slotIndex) to accept valid HTTPS shortcut")
+            XCTAssertEqual(engine.activeSpaceFavorites[slotIndex].title, "Shortcut \(slotIndex + 1)")
+            XCTAssertEqual(engine.activeSpaceFavorites[slotIndex].url, "https://site\(slotIndex + 1).example.test/")
+        }
+
+        XCTAssertFalse(
+            engine.addFavoriteShortcut(title: "Overflow 13", url: "https://overflow.example.test/"),
+            "13th shortcut must return false once all 12 slots are occupied"
+        )
+
+        // 4. FaviconCacheStore strictly ignores `isPrivate: true` and `runtime.isRunningTests == true`.
+        let testFaviconCache = engine.faviconCache
+        let initialRevision = testFaviconCache.cacheRevision
+        testFaviconCache.loadIconIfNeeded(forURLString: "https://example.test/", isPrivate: false)
+        testFaviconCache.loadIconIfNeeded(forURLString: "https://private.example.test/", isPrivate: true)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://example.test/"))
+        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://private.example.test/"))
+        XCTAssertEqual(
+            testFaviconCache.cacheRevision,
+            initialRevision,
+            "Hosted test runtime must never fetch or mutate FaviconCacheStore"
+        )
+
+        // Even under a non-test isolated runtime, `isPrivate: true` must strictly no-op with zero caching.
+        let nonTestIsolatedRuntime = RuntimeEnvironment(
+            mode: .isolatedProfile(sessionID: UUID()),
+            identity: .expected
+        )
+        XCTAssertFalse(nonTestIsolatedRuntime.isRunningTests)
+        let isolatedFaviconCache = FaviconCacheStore(runtime: nonTestIsolatedRuntime)
+        let isolatedInitialRev = isolatedFaviconCache.cacheRevision
+        isolatedFaviconCache.loadIconIfNeeded(forURLString: "http://127.0.0.1:1/private-site", isPrivate: true)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(isolatedFaviconCache.cachedImage(forURLString: "http://127.0.0.1:1/private-site"))
+        XCTAssertEqual(
+            isolatedFaviconCache.cacheRevision,
+            isolatedInitialRev,
+            "Private browsing must never fetch or cache favicons even outside test runtime"
+        )
+        isolatedFaviconCache.clearAll()
     }
 }

@@ -418,9 +418,18 @@ public struct BrowserSpace: Identifiable, Sendable, Equatable, Hashable, Codable
     }
 
     /// Stable deterministic UUIDs preserved from Phase 1 into Phase 3 SQLite migration.
+    /// Fresh launches seed only `engineeringID` (1 default Space); `designID` and `readingID`
+    /// remain reserved for legacy migration detection and test-store collision guards.
     public static let engineeringID = UUID(uuidString: "A1000000-0000-4000-8000-000000000001")!
     public static let designID = UUID(uuidString: "A1000000-0000-4000-8000-000000000002")!
     public static let readingID = UUID(uuidString: "A1000000-0000-4000-8000-000000000003")!
+
+    /// Legacy extra default Space UUIDs that may exist on earlier installs and can be pruned
+    /// safely by migration when completely untouched and empty.
+    public static let legacyExtraSeedIDs: [UUID] = [
+        designID,
+        readingID,
+    ]
 
     /// Production default Space identifiers that must NEVER be instantiated as persistent
     /// `WKWebsiteDataStore(forIdentifier:)` during automated hosted tests (A07).
@@ -438,24 +447,25 @@ public struct BrowserSpace: Identifiable, Sendable, Equatable, Hashable, Codable
             dotColorHexLight: "#2563EB",
             sortOrder: 0
         ),
-        BrowserSpace(
-            id: designID,
-            name: "Design",
-            dotColorHexDark: "#A78BFA",
-            dotColorHexLight: "#7C3AED",
-            sortOrder: 1
-        ),
-        BrowserSpace(
-            id: readingID,
-            name: "Reading",
-            dotColorHexDark: "#34D399",
-            dotColorHexLight: "#059669",
-            sortOrder: 2
-        ),
     ]
 
-    /// Generates fresh disposable Space identities for isolated automated tests (never overlapping production UUIDs).
+    /// Generates a fresh single disposable Space identity matching the production default (1 Space),
+    /// never overlapping production UUIDs.
     public static func makeDisposableTestSeeds() -> [BrowserSpace] {
+        [
+            BrowserSpace(
+                id: UUID(),
+                name: "Engineering",
+                dotColorHexDark: "#60A5FA",
+                dotColorHexLight: "#2563EB",
+                sortOrder: 0
+            ),
+        ]
+    }
+
+    /// Generates three fresh disposable Space identities (`Engineering`, `Design`, `Reading`)
+    /// for multi-Space isolation, migration, and persistence tests.
+    public static func makeMultiSpaceDisposableTestSeeds() -> [BrowserSpace] {
         [
             BrowserSpace(
                 id: UUID(),
@@ -915,6 +925,98 @@ public enum CornerRadiusID: String, CaseIterable, Sendable, Equatable, Codable, 
     }
 }
 
+public enum StartPageWallpaperID: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
+    case twilightHorizon = "twilight-horizon"
+    case sequoiaCanopy = "sequoia-canopy"
+    case midnightOcean = "midnight-ocean"
+    case warmDuskStudio = "warm-dusk-studio"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .twilightHorizon: return "Twilight Horizon"
+        case .sequoiaCanopy: return "Sequoia Canopy"
+        case .midnightOcean: return "Midnight Ocean"
+        case .warmDuskStudio: return "Warm Dusk Studio"
+        }
+    }
+
+    public var resourceName: String { rawValue }
+
+    public var accentHex: String {
+        switch self {
+        case .twilightHorizon: return "#C084FC"
+        case .sequoiaCanopy: return "#34D399"
+        case .midnightOcean: return "#38BDF8"
+        case .warmDuskStudio: return "#FB923C"
+        }
+    }
+
+    public var fallbackTopHex: String {
+        switch self {
+        case .twilightHorizon: return "#24133D"
+        case .sequoiaCanopy: return "#0F2A22"
+        case .midnightOcean: return "#0C2136"
+        case .warmDuskStudio: return "#331B14"
+        }
+    }
+
+    public var fallbackBottomHex: String {
+        switch self {
+        case .twilightHorizon: return "#0D0A18"
+        case .sequoiaCanopy: return "#081412"
+        case .midnightOcean: return "#07101A"
+        case .warmDuskStudio: return "#120C0B"
+        }
+    }
+}
+
+public enum StartPageTemplateID: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
+    case twilightClassic = "twilight-classic"
+    case sequoiaCanopyBento = "sequoia-canopy-bento"
+    case midnightFocusStrip = "midnight-focus-strip"
+    case warmDuskGlassTray = "warm-dusk-glass-tray"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .twilightClassic: return "Twilight Classic"
+        case .sequoiaCanopyBento: return "Sequoia Canopy Bento"
+        case .midnightFocusStrip: return "Midnight Focus Strip"
+        case .warmDuskGlassTray: return "Warm Dusk Glass Tray"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .twilightClassic: return "Split header, 2-row favourites & full Privacy Report"
+        case .sequoiaCanopyBento: return "Centered hero, single-row favourites & dual bento"
+        case .midnightFocusStrip: return "Editorial header, large 72pt tiles & slim shield bar"
+        case .warmDuskGlassTray: return "Centered hero, frosted favourites tray & Privacy Report"
+        }
+    }
+
+    public var pairedWallpaper: StartPageWallpaperID {
+        switch self {
+        case .twilightClassic: return .twilightHorizon
+        case .sequoiaCanopyBento: return .sequoiaCanopy
+        case .midnightFocusStrip: return .midnightOcean
+        case .warmDuskGlassTray: return .warmDuskStudio
+        }
+    }
+
+    public var dotColorHex: String {
+        switch self {
+        case .twilightClassic: return "#A855F7"
+        case .sequoiaCanopyBento: return "#34D399"
+        case .midnightFocusStrip: return "#38BDF8"
+        case .warmDuskGlassTray: return "#FB923C"
+        }
+    }
+}
+
 public enum TabHibernationThreshold: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
     case off = "off"
     case fifteenMinutes = "15m"
@@ -960,6 +1062,10 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
     public var cornerRadiusID: CornerRadiusID
     public var sidebarCollapsed: Bool
     public var showStartClock: Bool
+    public var showStartSearchBar: Bool
+    public var showStartPrivacyReport: Bool
+    public var startPageTemplateID: StartPageTemplateID
+    public var startPageWallpaperID: StartPageWallpaperID
     public var searchProvider: SearchProviderConfig
     public var contentBlockerEnabled: Bool
     public var floatingVideo: FloatingVideoSettings
@@ -976,6 +1082,10 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         cornerRadiusID: CornerRadiusID = .native,
         sidebarCollapsed: Bool = false,
         showStartClock: Bool = true,
+        showStartSearchBar: Bool = true,
+        showStartPrivacyReport: Bool = true,
+        startPageTemplateID: StartPageTemplateID = .twilightClassic,
+        startPageWallpaperID: StartPageWallpaperID = .twilightHorizon,
         searchProvider: SearchProviderConfig = .default,
         contentBlockerEnabled: Bool = true,
         floatingVideo: FloatingVideoSettings = .default,
@@ -991,6 +1101,10 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         self.cornerRadiusID = cornerRadiusID
         self.sidebarCollapsed = sidebarCollapsed
         self.showStartClock = showStartClock
+        self.showStartSearchBar = showStartSearchBar
+        self.showStartPrivacyReport = showStartPrivacyReport
+        self.startPageTemplateID = startPageTemplateID
+        self.startPageWallpaperID = startPageWallpaperID
         self.searchProvider = searchProvider
         self.contentBlockerEnabled = contentBlockerEnabled
         self.floatingVideo = floatingVideo
@@ -1008,6 +1122,10 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         case cornerRadiusID
         case sidebarCollapsed
         case showStartClock
+        case showStartSearchBar
+        case showStartPrivacyReport
+        case startPageTemplateID
+        case startPageWallpaperID
         case searchProvider
         case contentBlockerEnabled
         case floatingVideo
@@ -1026,6 +1144,11 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         self.cornerRadiusID = try container.decodeIfPresent(CornerRadiusID.self, forKey: .cornerRadiusID) ?? .native
         self.sidebarCollapsed = try container.decodeIfPresent(Bool.self, forKey: .sidebarCollapsed) ?? false
         self.showStartClock = try container.decodeIfPresent(Bool.self, forKey: .showStartClock) ?? true
+        self.showStartSearchBar = try container.decodeIfPresent(Bool.self, forKey: .showStartSearchBar) ?? true
+        self.showStartPrivacyReport = try container.decodeIfPresent(Bool.self, forKey: .showStartPrivacyReport) ?? true
+        let decodedTemplate = try container.decodeIfPresent(StartPageTemplateID.self, forKey: .startPageTemplateID) ?? .twilightClassic
+        self.startPageTemplateID = decodedTemplate
+        self.startPageWallpaperID = try container.decodeIfPresent(StartPageWallpaperID.self, forKey: .startPageWallpaperID) ?? decodedTemplate.pairedWallpaper
         self.searchProvider = try container.decodeIfPresent(SearchProviderConfig.self, forKey: .searchProvider) ?? .default
         self.contentBlockerEnabled = try container.decodeIfPresent(Bool.self, forKey: .contentBlockerEnabled) ?? true
         self.floatingVideo = try container.decodeIfPresent(FloatingVideoSettings.self, forKey: .floatingVideo) ?? .default
@@ -1096,7 +1219,9 @@ public struct FavoriteSlot: Identifiable, Sendable, Equatable, Codable {
         self.bookmarkID = bookmarkID
     }
 
-    public static func emptySlots(for spaceID: UUID, count: Int = 6) -> [FavoriteSlot] {
+    public static let defaultSlotCount: Int = 12
+
+    public static func emptySlots(for spaceID: UUID, count: Int = FavoriteSlot.defaultSlotCount) -> [FavoriteSlot] {
         (0..<count).map { FavoriteSlot(slotIndex: $0, spaceID: spaceID) }
     }
 }

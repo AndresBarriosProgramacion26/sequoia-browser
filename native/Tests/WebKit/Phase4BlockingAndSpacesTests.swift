@@ -391,7 +391,7 @@ final class Phase4BlockingAndSpacesTests: XCTestCase {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let spyRegistry = SpyWebViewRegistry(base: makeTrackedRegistry(runtime: runtime))
         let storage = RecordingPhase4Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
 
@@ -613,7 +613,7 @@ final class Phase4BlockingAndSpacesTests: XCTestCase {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let spyRegistry = SpyWebViewRegistry(base: makeTrackedRegistry(runtime: runtime))
         let storage = RecordingPhase4Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let readingSpace = spaces[2].id
@@ -634,7 +634,8 @@ final class Phase4BlockingAndSpacesTests: XCTestCase {
         let presetAmber = SpaceColorPreset.allPresets[4]
         let created = try XCTUnwrap(engine.createSpace(name: "Research", colorPreset: presetRose, activate: true))
         XCTAssertEqual(engine.activeSpaceID, created.id)
-        XCTAssertEqual(engine.favoritesBySpace[created.id]?.count, 6)
+        XCTAssertEqual(engine.favoritesBySpace[created.id]?.count, FavoriteSlot.defaultSlotCount)
+        XCTAssertEqual(engine.favoritesBySpace[created.id]?.count, 12)
 
         XCTAssertTrue(engine.renameSpace(id: created.id, newName: "Labs", colorPreset: presetAmber))
         XCTAssertEqual(engine.spaces.first(where: { $0.id == created.id })?.name, "Labs")

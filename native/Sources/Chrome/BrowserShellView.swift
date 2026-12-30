@@ -215,6 +215,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .ignoresSafeArea(.container, edges: .top)
         .background(
             WindowChromeConfigurator(
                 themePreference: settings.theme,
@@ -370,7 +371,8 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                     onOpenCommandBar: {
                         commandPaletteOpensInNewTab = false
                         isCommandPalettePresented = true
-                    }
+                    },
+                    musicController: musicController
                 )
             } else if showUnloadedCard {
                 unloadedTabCardView

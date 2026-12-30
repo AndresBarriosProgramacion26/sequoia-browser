@@ -12,6 +12,21 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
             "Expected compiled AppIcon.icns inside the app bundle Resources"
         )
+        for wallpaper in StartPageWallpaperID.allCases {
+            let bundled = Bundle.main.url(
+                forResource: wallpaper.resourceName,
+                withExtension: "png",
+                subdirectory: "StartPageWallpapers"
+            ) ?? Bundle.main.url(forResource: wallpaper.resourceName, withExtension: "png")
+            XCTAssertNotNil(
+                bundled,
+                "Expected bundled Start Page wallpaper \(wallpaper.resourceName).png in app Resources"
+            )
+        }
+        XCTAssertNil(
+            Bundle.main.url(forResource: "sequoia_startpage_templates", withExtension: "html"),
+            "native/Docs reference HTML must never be bundled into SequoiaBrowser.app"
+        )
     }
 
     func testHostedTestEnvironmentIsDetectedAndIsolated() throws {
@@ -45,12 +60,24 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             "Detecting test runtime should not create preferences file on disk"
         )
 
+        XCTAssertEqual(BrowserSpace.defaultSeeds.count, 1)
+        XCTAssertEqual(BrowserSpace.defaultSeeds.first?.id, BrowserSpace.engineeringID)
+
         let disposableSeeds = BrowserSpace.makeDisposableTestSeeds()
-        XCTAssertEqual(disposableSeeds.count, 3)
+        XCTAssertEqual(disposableSeeds.count, 1)
         for seed in disposableSeeds {
             XCTAssertFalse(
                 BrowserSpace.productionSeedIDs.contains(seed.id),
                 "Disposable test Space seeds must never reuse production Space UUIDs"
+            )
+        }
+
+        let multiSpaceSeeds = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
+        XCTAssertEqual(multiSpaceSeeds.count, 3)
+        for seed in multiSpaceSeeds {
+            XCTAssertFalse(
+                BrowserSpace.productionSeedIDs.contains(seed.id),
+                "Multi-Space disposable seeds must never reuse production Space UUIDs"
             )
         }
     }

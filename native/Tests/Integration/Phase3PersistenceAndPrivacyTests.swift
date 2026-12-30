@@ -752,6 +752,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
             relaunched.bookmarksForActiveSpace.contains(where: { $0.url == pageBURL.absoluteString }),
             "Bookmarks must be restored on relaunch"
         )
+        XCTAssertEqual(relaunched.activeSpaceFavorites.count, FavoriteSlot.defaultSlotCount)
         XCTAssertEqual(relaunched.activeSpaceFavorites.first?.title, "Origin B Home")
         XCTAssertEqual(relaunched.activeSpaceFavorites.first?.url, favoriteURL.absoluteString)
 
@@ -1099,7 +1100,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         activeEngines.append(engine)
 
         let engineSpaceIDs = Set(engine.spaces.map(\.id))
-        XCTAssertFalse(engineSpaceIDs.isEmpty)
+        XCTAssertEqual(engineSpaceIDs.count, 1, "Fresh default BrowserEngine launch must start with 1 default Space")
         XCTAssertTrue(
             BrowserSpace.productionSeedIDs.isDisjoint(with: engineSpaceIDs),
             "Hosted test BrowserEngine must never use production Space seed UUIDs"
@@ -1165,7 +1166,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
 
         let db = try makeTrackedDatabase(at: dbURL)
         let chooser = TestDownloadDestinationChooser(directory: downloadsDir)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let readingID = spaces[2].id
@@ -1428,7 +1429,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
     // MARK: - Test 11: Local Pin vs Confirmed Shared Pin Across Spaces With Isolated Stores (A12/A13/A14)
 
     func testLocalPinVsConfirmedSharedPinAcrossSpacesWithIsolatedStores() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let readingID = spaces[2].id
@@ -1694,7 +1695,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let readingID = spaces[2].id
@@ -1821,7 +1822,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID, storage: db)
@@ -1902,7 +1903,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
     func testFailedSessionRestoreDoesNotOverwriteExistingSessionAndAllowsRetry() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p3-a69-restore-fail")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
 
@@ -1974,7 +1975,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
     func testStartupRestorationPreservesPreRestoreUserTabsNavigationAndPrivateSession() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p3-a70-prerestore")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
 
@@ -2032,7 +2033,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let realDB = try makeTrackedDatabase(at: dbURL)
         let proxy = makeTrackedProxy(underlying: realDB)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: designID, storage: proxy)
@@ -2138,7 +2139,7 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let engID = spaces[0].id
         let designID = spaces[1].id
         let readingID = spaces[2].id

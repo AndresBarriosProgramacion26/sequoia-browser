@@ -281,11 +281,169 @@ public actor BrowserDatabase: BrowserStorageManaging {
     }
 
     /// Builds the full production `DatabaseMigrator` (`v1_initial_schema`, `v2_fts_backfill`,
-    /// `v3_saved_tabs_is_pinned`, `v4_phase4_site_exceptions`, `v5_phase61_site_permissions`)
-    /// with optional additional migrations (used in tests for rollback verification).
+    /// `v3_saved_tabs_is_pinned`, `v4_phase4_site_exceptions`, `v5_phase61_site_permissions`,
+    /// `v6_prune_unused_legacy_default_spaces`) with optional additional migrations (used in tests
+    /// for rollback verification).
     public static func makeMigrator(
         extraMigrations: [(String, @Sendable (Database) throws -> Void)] = []
     ) -> DatabaseMigrator {
+        var migrator = makePreV6Migrator()
+
+        // Spaces default reduction: safely prune untouched legacy `Design` / `Reading` Spaces
+        // when they contain zero user data, while strictly preserving any Space with user data
+        // or a renamed title and never deleting the last remaining Space.
+        migrator.registerMigration("v6_prune_unused_legacy_default_spaces", foreignKeyChecks: .immediate) { db in
+            let legacyDefaultNamesByID: [UUID: String] = [
+                BrowserSpace.designID: "Design",
+                BrowserSpace.readingID: "Reading",
+            ]
+
+            for legacyID in BrowserSpace.legacyExtraSeedIDs {
+                guard let expectedDefaultName = legacyDefaultNamesByID[legacyID] else {
+                    continue
+                }
+                let legacyIDString = legacyID.uuidString
+
+                guard let existingName = try String.fetchOne(
+                    db,
+                    sql: "SELECT name FROM spaces WHERE id = ?",
+                    arguments: [legacyIDString]
+                ), existingName == expectedDefaultName else {
+                    continue
+                }
+
+                let totalSpaces = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM spaces") ?? 0
+                guard totalSpaces > 1 else {
+                    continue
+                }
+
+                let hasUserTabs = (try Int.fetchOne(
+                    db,
+                    sql: """
+                    SELECT 1 FROM saved_tabs
+                    WHERE spaceId = ?
+                      AND ((url IS NOT NULL AND TRIM(url) != '') OR isPinned = 1 OR pinId IS NOT NULL)
+                    LIMIT 1
+                    """,
+                    arguments: [legacyIDString]
+                )) != nil
+                let hasBookmarks = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM bookmarks WHERE spaceId = ? LIMIT 1",
+                    arguments: [legacyIDString]
+                )) != nil
+                let hasHistory = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM history_entries WHERE spaceId = ? LIMIT 1",
+                    arguments: [legacyIDString]
+                )) != nil
+                let hasDownloads = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM downloads WHERE spaceId = ? LIMIT 1",
+                    arguments: [legacyIDString]
+                )) != nil
+                let hasSiteExceptions = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM site_exceptions WHERE spaceId = ? LIMIT 1",
+                    arguments: [legacyIDString]
+                )) != nil
+                let hasSiteMediaPermissions = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM site_media_permissions WHERE spaceId = ? LIMIT 1",
+                    arguments: [legacyIDString]
+                )) != nil
+
+                guard !hasUserTabs
+                    && !hasBookmarks
+                    && !hasHistory
+                    && !hasDownloads
+                    && !hasSiteExceptions
+                    && !hasSiteMediaPermissions
+                else {
+                    continue
+                }
+
+                // Re-point session_state BEFORE deleting from `spaces` so ON DELETE CASCADE never removes session_state.
+                if let fallbackSpaceID = try String.fetchOne(
+                    db,
+                    sql: """
+                    SELECT id FROM spaces
+                    WHERE id != ?
+                    ORDER BY sortOrder ASC, id ASC
+                    LIMIT 1
+                    """,
+                    arguments: [legacyIDString]
+                ) {
+                    try db.execute(
+                        sql: """
+                        UPDATE session_state
+                        SET activeSpaceId = ?
+                        WHERE singleton = 1 AND activeSpaceId = ?
+                        """,
+                        arguments: [fallbackSpaceID, legacyIDString]
+                    )
+                }
+
+                try db.execute(
+                    sql: "DELETE FROM selected_tabs WHERE spaceId = ?",
+                    arguments: [legacyIDString]
+                )
+                try db.execute(
+                    sql: "DELETE FROM saved_tabs WHERE spaceId = ?",
+                    arguments: [legacyIDString]
+                )
+                try db.execute(
+                    sql: "DELETE FROM spaces WHERE id = ?",
+                    arguments: [legacyIDString]
+                )
+            }
+
+            // Ensure session_state.activeSpaceId points to a valid existing Space.
+            if let currentActiveSpaceID = try String.fetchOne(
+                db,
+                sql: "SELECT activeSpaceId FROM session_state WHERE singleton = 1"
+            ) {
+                let activeExists = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM spaces WHERE id = ? LIMIT 1",
+                    arguments: [currentActiveSpaceID]
+                )) != nil
+                if !activeExists,
+                   let firstRemainingID = try String.fetchOne(
+                       db,
+                       sql: "SELECT id FROM spaces ORDER BY sortOrder ASC, id ASC LIMIT 1"
+                   )
+                {
+                    try db.execute(
+                        sql: "UPDATE session_state SET activeSpaceId = ? WHERE singleton = 1",
+                        arguments: [firstRemainingID]
+                    )
+                }
+            }
+
+            // Re-normalize sortOrder (0, 1, 2, ...) across remaining Spaces.
+            let remainingSpaceIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM spaces ORDER BY sortOrder ASC, id ASC"
+            )
+            for (normalizedOrder, spaceIDString) in remainingSpaceIDs.enumerated() {
+                try db.execute(
+                    sql: "UPDATE spaces SET sortOrder = ? WHERE id = ?",
+                    arguments: [normalizedOrder, spaceIDString]
+                )
+            }
+        }
+
+        for (identifier, migration) in extraMigrations {
+            migrator.registerMigration(identifier, foreignKeyChecks: .immediate, migrate: migration)
+        }
+
+        return migrator
+    }
+
+    /// Builds a migrator containing production migrations `v1` through `v5` (omitting
+    /// `v6_prune_unused_legacy_default_spaces`) for testing legacy default Space pruning upgrades.
+    internal static func makePreV6Migrator() -> DatabaseMigrator {
         var migrator = makePreV5Migrator()
 
         // Phase 6.1 (A94): Per-Space, per-secure-origin camera/microphone site permissions.
@@ -304,10 +462,6 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 CREATE INDEX idx_site_media_permissions_space
                 ON site_media_permissions(spaceId)
                 """)
-        }
-
-        for (identifier, migration) in extraMigrations {
-            migrator.registerMigration(identifier, foreignKeyChecks: .immediate, migrate: migration)
         }
 
         return migrator

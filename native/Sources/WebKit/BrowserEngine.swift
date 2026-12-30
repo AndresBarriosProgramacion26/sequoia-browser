@@ -134,6 +134,9 @@ public final class BrowserEngine: WebMediaCommandDispatching {
     public let mediaBridgeCoordinator: MediaBridgeCoordinator
     public private(set) var hibernationPolicy: TabHibernationPolicy
 
+    /// Phase 6.4 privacy-first, zero-cookie Start Page favicon cache & direct-origin fetcher.
+    public let faviconCache: FaviconCacheStore
+
     /// Validated per-tab web media snapshots keyed by tab UUID (non-observable to eliminate 1 Hz SwiftUI invalidations; A127 #3).
     @ObservationIgnored
     public private(set) var webMediaSnapshots: [UUID: WebMediaSnapshot] = [:]
@@ -217,7 +220,7 @@ public final class BrowserEngine: WebMediaCommandDispatching {
     /// Native Find in Page state backed by public `WKWebView.find(_:configuration:)`.
     public var findState: FindInPageState = FindInPageState()
 
-    /// Editable 6-slot Start Page favorites per normal Space (empty by default; never populated with demo mocks).
+    /// Editable 12-slot Start Page favorites per normal Space (empty by default; never populated with demo mocks).
     public var favoritesBySpace: [UUID: [FavoriteSlot]]
 
     /// In-memory bookmarks and history snapshots for the active Space (populated by Phase 3 storage).
@@ -241,7 +244,7 @@ public final class BrowserEngine: WebMediaCommandDispatching {
     @ObservationIgnored
     public var onSettingsChanged: (@MainActor (BrowserSettings) -> Void)?
 
-    /// Phase 3 persistence hook fired when a Space's 6 editable Start Page favorite slots change.
+    /// Phase 3 persistence hook fired when a Space's 12 editable Start Page favorite slots change.
     @ObservationIgnored
     public var onFavoritesChanged: (@MainActor (UUID, [FavoriteSlot]) -> Void)?
 
@@ -571,6 +574,7 @@ public final class BrowserEngine: WebMediaCommandDispatching {
         self.mediaCaptureAuthorizer = mediaCaptureAuthorizer ?? SystemAVCaptureAuthorizer(isRunningTests: runtime.isRunningTests)
         self.settings = settings
         self.favoritesBySpace = initialFavorites
+        self.faviconCache = FaviconCacheStore(runtime: runtime)
         let mediaBridge = MediaBridgeCoordinator(allowFixtureHooks: runtime.isRunningTests)
         self.mediaBridgeCoordinator = mediaBridge
         self.hibernationPolicy = TabHibernationPolicy(
@@ -1019,7 +1023,71 @@ public final class BrowserEngine: WebMediaCommandDispatching {
         favoritesBySpace[activeSpaceID] ?? FavoriteSlot.emptySlots(for: activeSpaceID)
     }
 
-    // MARK: - Start Page Favorites, Command Search & Settings Helpers (Phase 2)
+    /// Count of hibernated normal-Space tabs across the browser (displayed in Start Page Privacy & Memory card).
+    public var hibernatedNormalTabCount: Int {
+        tabStore.tabs.filter { !$0.isPrivate && $0.isHibernated }.count
+    }
+
+    /// Count of visible tabs in the currently active Space or private session.
+    public var activeSpaceOpenTabCount: Int {
+        activeVisibleTabs.count
+    }
+
+    /// Normalized hosts where content-blocking shields are currently paused in the active Space.
+    public var activeSpacePausedShieldHosts: [String] {
+        siteExceptions(inSpace: activeSpaceID)
+    }
+
+    public func applyStartPageTemplate(_ templateID: StartPageTemplateID) {
+        updateSettings {
+            $0.startPageTemplateID = templateID
+            $0.startPageWallpaperID = templateID.pairedWallpaper
+        }
+    }
+
+    public func applyStartPageWallpaper(_ wallpaperID: StartPageWallpaperID) {
+        updateSettings {
+            $0.startPageWallpaperID = wallpaperID
+        }
+    }
+
+    // MARK: - Start Page Favorites, Command Search & Settings Helpers (Phase 2 & 6.4)
+
+    @discardableResult
+    public func addFavoriteShortcut(spaceID: UUID? = nil, title: String, url: String) -> Bool {
+        let targetSpaceID = spaceID ?? activeSpaceID
+        guard !deletedSpaceIDs.contains(targetSpaceID) else { return false }
+        let slots = favoritesBySpace[targetSpaceID] ?? FavoriteSlot.emptySlots(for: targetSpaceID)
+        guard let emptySlot = slots.first(where: \.isEmpty) else {
+            return false
+        }
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            lastRejectionNotice = .malformedURL
+            return false
+        }
+        let resolution = urlResolver.resolve(trimmedURL, searchConfig: settings.searchProvider)
+        switch resolution {
+        case .navigate(let validatedURL):
+            guard PrivacyBoundary.isEligibleForPersistence(url: validatedURL) else {
+                lastRejectionNotice = .authSecretNotPersistable
+                return false
+            }
+            updateFavoriteSlot(
+                spaceID: targetSpaceID,
+                slotIndex: emptySlot.slotIndex,
+                title: title,
+                url: validatedURL.absoluteString
+            )
+            return true
+        case .rejected(let reason):
+            lastRejectionNotice = reason
+            return false
+        case .startPage, .search:
+            lastRejectionNotice = .malformedURL
+            return false
+        }
+    }
 
     public func updateFavoriteSlot(
         spaceID: UUID? = nil,
@@ -1406,7 +1474,7 @@ public final class BrowserEngine: WebMediaCommandDispatching {
         let startFavorites = (try? await storage.listStartFavorites(spaceID: spaceID)) ?? []
         guard !deletedSpaceIDs.contains(spaceID) else { return }
 
-        // A19: Always rebuild all 6 FavoriteSlots from authoritative storage even when empty.
+        // A19: Always rebuild all 12 FavoriteSlots from authoritative storage even when empty.
         var slots = FavoriteSlot.emptySlots(for: spaceID)
         for favorite in startFavorites {
             let idx = favorite.sortOrder
@@ -2118,6 +2186,9 @@ public final class BrowserEngine: WebMediaCommandDispatching {
                 await registry.clearWebsiteData(for: .space(space.id))
             }
             clearedCategories.append("cookies and cached site data")
+        }
+        if scope.clearSiteData || scope.clearBookmarksAndFavorites {
+            faviconCache.clearAll()
         }
 
         // A72: Surface post-clear snapshot & metadata refresh errors honestly!

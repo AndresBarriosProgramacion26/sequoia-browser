@@ -309,8 +309,9 @@ final class CommandSearchEngineTests: XCTestCase {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let browser = BrowserEngine(runtime: runtime)
 
-        // Starts with 6 clean empty slots (no demo URLs).
-        XCTAssertEqual(browser.activeSpaceFavorites.count, 6)
+        // Starts with 12 clean empty slots (no demo URLs).
+        XCTAssertEqual(browser.activeSpaceFavorites.count, FavoriteSlot.defaultSlotCount)
+        XCTAssertEqual(browser.activeSpaceFavorites.count, 12)
         XCTAssertTrue(browser.activeSpaceFavorites.allSatisfy(\.isEmpty))
 
         var settingsCallbacks = 0

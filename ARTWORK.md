@@ -69,3 +69,16 @@ Recompute from the repository root with `shasum -a 256 design-assets/* native/Re
 | [src/assets/images/sequoia_wallpaper_light_1797697653918.jpg](src/assets/images/sequoia_wallpaper_light_1797697653918.jpg) | `49cd9ddd7e26fef3e951499b6bc66634d326c22b1c95844e19ccfded42e9156e` |
 
 </details>
+
+## Start page wallpapers
+
+On 30 December 2026 the owner confirmed generating the four designs in Google Antigravity from their own prompts, with no third-party artwork or returned citations, and approved public reuse. See the [Antigravity terms](https://antigravity.google/terms/) and [Google terms](https://policies.google.com/terms#toc-content). The embedded PNGs contain Google Generative AI metadata. Signatures and the exact processing steps between versions were not independently verified.
+
+The [HTML template](native/Docs/sequoia_startpage_templates.html) embeds the preview versions. The native start page and its thumbnails use the separate [bundled PNGs](native/Resources/StartPageWallpapers/). Both versions are identified by SHA-256 below.
+
+| File | Embedded preview | Native resource |
+| --- | --- | --- |
+| twilight-horizon.png | `172bbd9ab309987c51167f4350081ec2502fad53080db697f418340a8fe2c555` | `eafdfbed69972042b779fd137f802c882df2330f6d58ef1405298d7235a66c9a` |
+| sequoia-canopy.png | `d3771f15b49c7be79ece2a2ac0112faf06260de8abfb963f4b1f37510eff1275` | `77bb2287621eec20dfd3badb2356a631d9c97e0bf4e92061e3835a3c56059c05` |
+| midnight-ocean.png | `cb1340e0f3b81e5d2f810dd7cbe2de5bc9056300000a89b03e98500b9b734739` | `8e96a8fcaa28c56d21e2e6f1c1daf17f1f802c5c34aebafcb16dbfc27306c055` |
+| warm-dusk-studio.png | `63be693bd6cb1b8152f22877b79098f25e8441bed9d45eaeca81972f40adaa08` | `56f7e38218eff0ec9a0c24d1e6610ac27f39a8f58dd807115631709a47c3de6b` |

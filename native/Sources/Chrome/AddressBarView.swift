@@ -330,18 +330,21 @@ public struct AddressBarView: View {
             return theme.controlFocusedFill.color
         }
         if isHovered {
-            return theme.controlHoverFill.color
+            return isDark ? theme.controlHoverFill.color : Color.white.opacity(0.84)
         }
-        return theme.controlFill.color
+        return isDark ? theme.controlFill.color : Color.white.opacity(0.68)
     }
 
     private var borderStroke: Color {
-        isFocused ? theme.controlFocusedBorder.color : theme.controlBorder.color
+        if isFocused {
+            return palette.accent(isDark: isDark).opacity(isDark ? 0.55 : 0.45)
+        }
+        return theme.controlBorder.color
     }
 
     public var body: some View {
         ZStack(alignment: .bottomLeading) {
-            HStack(spacing: compact ? 5 : 6) {
+            HStack(spacing: compact ? 4 : 5) {
                 leadingStatusIcon
 
                 ShieldIndicatorButton(
@@ -401,7 +404,7 @@ public struct AddressBarView: View {
                                 ? theme.textPrimary
                                 : theme.textMuted
                         )
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 3.5)
                         .padding(.vertical, 1.5)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -414,7 +417,7 @@ public struct AddressBarView: View {
                 .accessibilityLabel("Open Command Bar")
                 .accessibilityIdentifier("sequoia.addressBar.commandTrigger")
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 7)
             .frame(height: barHeight)
 
             // Subtle loading progress hairline along bottom edge while active tab loads.
@@ -438,9 +441,11 @@ public struct AddressBarView: View {
         )
         .clipShape(radius.innerShape)
         .shadow(
-            color: isFocused ? Color.black.opacity(isDark ? 0.22 : 0.06) : Color.clear,
-            radius: 2,
-            y: 1
+            color: isFocused
+                ? palette.accent(isDark: isDark).opacity(isDark ? 0.22 : 0.16)
+                : Color.clear,
+            radius: 3,
+            y: 0
         )
         .onHover { isHovered = $0 }
         .onChange(of: activeTab.id) { _, _ in
@@ -571,23 +576,41 @@ public struct TabGlyphView: View {
     public let paletteID: PaletteID
     public let isDark: Bool
     public let size: CGFloat
+    public let faviconCache: FaviconCacheStore?
 
     public init(
         tab: BrowserTab,
         logoID: BrandLogoID,
         paletteID: PaletteID,
         isDark: Bool,
-        size: CGFloat = 13.5
+        size: CGFloat = 13.5,
+        faviconCache: FaviconCacheStore? = nil
     ) {
         self.tab = tab
         self.logoID = logoID
         self.paletteID = paletteID
         self.isDark = isDark
         self.size = size
+        self.faviconCache = faviconCache
     }
 
     private var theme: SequoiaThemeTokens {
         SequoiaThemeTokens.tokens(isDark: isDark)
+    }
+
+    private func requestFaviconIfEligible() {
+        guard !tab.isPrivate,
+              !tab.isStartPage,
+              !tab.isInsecureHTTP,
+              let spaceID = tab.identity.spaceID
+        else {
+            return
+        }
+        faviconCache?.loadIconIfNeeded(
+            forURLString: tab.url?.absoluteString,
+            spaceID: spaceID,
+            isPrivate: false
+        )
     }
 
     public var body: some View {
@@ -618,6 +641,17 @@ public struct TabGlyphView: View {
                 Image(systemName: "exclamationmark.triangle")
                     .font(.system(size: size * 0.85, weight: .medium))
                     .foregroundStyle(Color(hex: isDark ? "#FB923C" : "#EA580C"))
+            } else if let spaceID = tab.identity.spaceID,
+                      let cached = faviconCache?.cachedImage(
+                          forURLString: tab.url?.absoluteString,
+                          spaceID: spaceID
+                      )
+            {
+                Image(nsImage: cached)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
             } else {
                 Image(systemName: "globe")
                     .font(.system(size: size * 0.85, weight: .medium))
@@ -626,6 +660,15 @@ public struct TabGlyphView: View {
         }
         .frame(width: size, height: size)
         .opacity(tab.isHibernated ? 0.55 : 1.0)
+        .onAppear {
+            requestFaviconIfEligible()
+        }
+        .onChange(of: tab.url) { _, _ in
+            requestFaviconIfEligible()
+        }
+        .onChange(of: tab.identity) { _, _ in
+            requestFaviconIfEligible()
+        }
         .accessibilityHidden(true)
     }
 }
@@ -675,12 +718,12 @@ public struct TabAudioIndicatorButton: View {
             .help(isMuted ? "Unmute tab audio" : "Mute tab audio")
             .accessibilityLabel(isMuted ? "Unmute \(tabTitle)" : "Mute \(tabTitle)")
         } else {
-            // A28: Do not present a fake clickable mute control before Phase 5 audio controls land.
+            // Present a non-interactive audio indicator when mute controls are unavailable.
             indicatorGlyph
                 .frame(width: 16, height: 16)
                 .opacity(0.75)
-                .help("Audio controls arrive in Phase 5")
-                .accessibilityLabel("\(tabTitle) audio indicator (controls available in Phase 5)")
+                .help("Tab is playing audio")
+                .accessibilityLabel("\(tabTitle) is playing audio")
         }
     }
 

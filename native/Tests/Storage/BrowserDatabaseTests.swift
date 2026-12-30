@@ -71,6 +71,42 @@ final class BrowserDatabaseTests: XCTestCase {
         tempRootURL.appendingPathComponent(name, isDirectory: false)
     }
 
+    private static let legacyThreeSpaces: [BrowserSpace] = [
+        BrowserSpace(
+            id: BrowserSpace.engineeringID,
+            name: "Engineering",
+            dotColorHexDark: "#60A5FA",
+            dotColorHexLight: "#2563EB",
+            sortOrder: 0
+        ),
+        BrowserSpace(
+            id: BrowserSpace.designID,
+            name: "Design",
+            dotColorHexDark: "#A78BFA",
+            dotColorHexLight: "#7C3AED",
+            sortOrder: 1
+        ),
+        BrowserSpace(
+            id: BrowserSpace.readingID,
+            name: "Reading",
+            dotColorHexDark: "#34D399",
+            dotColorHexLight: "#059669",
+            sortOrder: 2
+        ),
+    ]
+
+    private func seedLegacyMultiSpaces(in db: BrowserDatabase) async throws {
+        for space in Self.legacyThreeSpaces {
+            try await db.upsertSpace(space)
+        }
+    }
+
+    private func seedLegacyMultiSpaces(in storage: ManagedBrowserStorage) async throws {
+        for space in Self.legacyThreeSpaces {
+            try await storage.upsertSpace(space)
+        }
+    }
+
     // MARK: - 1. WAL Mode & Foreign Keys
 
     func testWALModeAndForeignKeysEnabledOnReadAndWriteConnections() async throws {
@@ -271,6 +307,7 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertTrue(remainingOmegaHistory.isEmpty)
 
         // Space deletion -> cleans FTS rows before cascading source rows
+        try await seedLegacyMultiSpaces(in: db)
         let readingID = BrowserSpace.readingID
         try await db.recordHistoryVisit(
             spaceID: readingID,
@@ -323,6 +360,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
     func testIdenticalURLsIsolatedAcrossSpacesAndFilteredBeforeLimit() async throws {
         let db = track(try BrowserDatabase(databaseURL: makeDatabaseURL()))
+        try await seedLegacyMultiSpaces(in: db)
 
         let spaceA = BrowserSpace.engineeringID
         let spaceB = BrowserSpace.designID
@@ -638,7 +676,7 @@ final class BrowserDatabaseTests: XCTestCase {
         )
 
         let initialSnapshot = SessionSnapshot(
-            spaces: BrowserSpace.defaultSeeds,
+            spaces: Self.legacyThreeSpaces,
             globalPins: [pin1, pin2],
             savedTabs: [engPinTab, engNormalTab, engStartTab, designTab, readingStartTab],
             selectedTabBySpace: [
@@ -672,7 +710,7 @@ final class BrowserDatabaseTests: XCTestCase {
             let restoredSnapshot = try await db2.loadSessionSnapshot()
             let restored = try XCTUnwrap(restoredSnapshot)
             XCTAssertEqual(restored.activeSpaceID, designID)
-            XCTAssertEqual(restored.spaces, BrowserSpace.defaultSeeds)
+            XCTAssertEqual(restored.spaces, Self.legacyThreeSpaces)
             XCTAssertEqual(restored.globalPins, [pin1, pin2])
             XCTAssertEqual(restored.selectedTabBySpace[engID], engNormalTab.id)
             XCTAssertEqual(restored.selectedTabBySpace[designID], designTab.id)
@@ -691,7 +729,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
             // Save a second snapshot removing obsolete tabs and pin2.
             let updatedSnapshot = SessionSnapshot(
-                spaces: BrowserSpace.defaultSeeds,
+                spaces: Self.legacyThreeSpaces,
                 globalPins: [pin1],
                 savedTabs: [engPinTab, readingStartTab],
                 selectedTabBySpace: [
@@ -930,6 +968,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
     func testFTS5SearchBenchmarkMedianLatencyUnderTenMilliseconds() async throws {
         let db = track(try BrowserDatabase(databaseURL: makeDatabaseURL(name: "benchmark.sqlite")))
+        try await seedLegacyMultiSpaces(in: db)
 
         let engID = BrowserSpace.engineeringID
         let designID = BrowserSpace.designID
@@ -1321,6 +1360,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
     func testScopedDataClearingPreservesBookmarksAndTabsByDefault() async throws {
         let db = track(try BrowserDatabase(databaseURL: makeDatabaseURL(name: "scoped-clear.sqlite")))
+        try await seedLegacyMultiSpaces(in: db)
         let engID = BrowserSpace.engineeringID
         let designID = BrowserSpace.designID
 
@@ -1339,7 +1379,7 @@ final class BrowserDatabaseTests: XCTestCase {
         let designTab = SavedTabRecord(id: UUID(), spaceID: designID, isPinned: false, title: "Design Tab", url: "https://example.org/design", sortOrder: 0)
         try await db.saveSessionSnapshot(
             SessionSnapshot(
-                spaces: BrowserSpace.defaultSeeds,
+                spaces: Self.legacyThreeSpaces,
                 globalPins: [pin],
                 savedTabs: [engTab, designTab],
                 selectedTabBySpace: [engID: engTab.id, designID: designTab.id],
@@ -1670,6 +1710,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
     func testSpaceScopedBookmarkIDPreventsCrossSpaceDeletionOrOverwrite() async throws {
         let db = track(try BrowserDatabase(databaseURL: makeDatabaseURL(name: "space-scoped-bm.sqlite")))
+        try await seedLegacyMultiSpaces(in: db)
         let engID = BrowserSpace.engineeringID
         let designID = BrowserSpace.designID
 
@@ -1843,7 +1884,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
         try await db.saveSessionSnapshot(
             SessionSnapshot(
-                spaces: BrowserSpace.defaultSeeds,
+                spaces: Self.legacyThreeSpaces,
                 globalPins: [sharedPin1, sharedPin2],
                 savedTabs: [engPinTab, engNormalTab, designPinTab, designNormalTab, readingPinTab],
                 selectedTabBySpace: [
@@ -1926,7 +1967,9 @@ final class BrowserDatabaseTests: XCTestCase {
 
     func testSaveSessionSnapshotWithDisposableSpacesPrunesUnusedProductionSeeds() async throws {
         let dbURL = makeDatabaseURL(name: "disposable-spaces-a77.sqlite")
-        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        XCTAssertEqual(BrowserSpace.defaultSeeds.count, 1)
+        XCTAssertEqual(BrowserSpace.makeDisposableTestSeeds().count, 1)
+        let disposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         XCTAssertEqual(disposableSpaces.count, 3)
         XCTAssertTrue(Set(disposableSpaces.map(\.id)).isDisjoint(with: BrowserSpace.productionSeedIDs))
 
@@ -2151,6 +2194,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
         do {
             let db = track(try BrowserDatabase(databaseURL: dbURL))
+            try await seedLegacyMultiSpaces(in: db)
 
             // Verify v4 table and index exist.
             let tableExists: Int? = try await db.executeTestRead { rawDB in
@@ -2411,7 +2455,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
         try await managed.saveSessionSnapshot(
             SessionSnapshot(
-                spaces: BrowserSpace.defaultSeeds,
+                spaces: Self.legacyThreeSpaces,
                 globalPins: [sharedPin],
                 savedTabs: [engTab, designTab, readingTab],
                 selectedTabBySpace: [
@@ -2546,6 +2590,7 @@ final class BrowserDatabaseTests: XCTestCase {
 
         do {
             let db = track(try BrowserDatabase(databaseURL: dbURL))
+            try await seedLegacyMultiSpaces(in: db)
 
             let tableExists: Int? = try await db.executeTestRead { rawDB in
                 try Int.fetchOne(
@@ -2748,6 +2793,7 @@ final class BrowserDatabaseTests: XCTestCase {
         let managed = track(ManagedBrowserStorage(databaseURL: dbURL))
         let state = await managed.initializeStorageIfNeeded()
         XCTAssertEqual(state, .ready)
+        try await seedLegacyMultiSpaces(in: managed)
 
         let engID = BrowserSpace.engineeringID
         let designID = BrowserSpace.designID
@@ -2886,7 +2932,7 @@ final class BrowserDatabaseTests: XCTestCase {
         let backupDBURL = backupDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
         let restoreDBURL = restoreDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
 
-        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let disposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         XCTAssertEqual(disposableSpaces.count, 3)
 
         let sharedPinA = GlobalPin(id: UUID(), url: "https://swift.org/", title: "Swift", sortOrder: 0)
@@ -3287,5 +3333,252 @@ final class BrowserDatabaseTests: XCTestCase {
         let recoveredSync = try await recovered.writerSynchronousMode()
         XCTAssertEqual(recoveredSync, 2, "Recovered database must also run with PRAGMA synchronous = FULL (2)")
         try await recovered.closeStorage()
+    }
+
+    // MARK: - 33. Spaces Default Reduction: v6 Prunes Untouched Legacy Design & Reading Spaces
+
+    func testV6MigrationPrunesUntouchedLegacyDesignAndReadingSpaces() async throws {
+        // Fresh database seeds only 1 default Space (Engineering).
+        let freshURL = makeDatabaseURL(name: "v6-fresh-single-space.sqlite")
+        do {
+            let freshDB = track(try BrowserDatabase(databaseURL: freshURL))
+            let freshSpaceIDs: [String] = try await freshDB.executeTestRead { rawDB in
+                try String.fetchAll(rawDB, sql: "SELECT id FROM spaces ORDER BY sortOrder ASC")
+            }
+            XCTAssertEqual(freshSpaceIDs, [BrowserSpace.engineeringID.uuidString])
+            try await freshDB.closeStorage()
+        }
+
+        // Pre-v6 database populated with all 3 legacy Spaces where Design & Reading are untouched.
+        let legacyURL = makeDatabaseURL(name: "v6-prune-untouched-legacy.sqlite")
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+        let readingID = BrowserSpace.readingID
+
+        let engTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: engID,
+            title: "Engineering Workspace",
+            url: "https://eng.example.org/workspace",
+            sortOrder: 0
+        )
+        let designBlankStartTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: designID,
+            title: "Start Page",
+            url: nil,
+            sortOrder: 0
+        )
+        let readingBlankStartTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: readingID,
+            title: "Start Page",
+            url: nil,
+            sortOrder: 0
+        )
+
+        do {
+            let v5DB = track(
+                try BrowserDatabase(
+                    databaseURL: legacyURL,
+                    migrator: BrowserDatabase.makePreV6Migrator()
+                )
+            )
+            // Persist all 3 legacy Spaces with activeSpaceId pointing at untouched Design!
+            try await v5DB.saveSessionSnapshot(
+                SessionSnapshot(
+                    spaces: Self.legacyThreeSpaces,
+                    globalPins: [],
+                    savedTabs: [engTab, designBlankStartTab, readingBlankStartTab],
+                    selectedTabBySpace: [
+                        engID: engTab.id,
+                        designID: designBlankStartTab.id,
+                        readingID: readingBlankStartTab.id,
+                    ],
+                    activeSpaceID: designID
+                )
+            )
+            _ = try await v5DB.upsertBookmark(
+                BookmarkRecord(
+                    spaceID: engID,
+                    title: "Engineering Spec",
+                    url: "https://eng.example.org/spec"
+                )
+            )
+            try await v5DB.recordHistoryVisit(
+                spaceID: engID,
+                url: "https://eng.example.org/history",
+                title: "Engineering History Item",
+                visitedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+            try await v5DB.closeStorage()
+        }
+
+        // Open with full production migrator (v6_prune_unused_legacy_default_spaces).
+        do {
+            let migratedDB = track(try BrowserDatabase(databaseURL: legacyURL))
+
+            let integrity: String? = try await migratedDB.executeTestRead { rawDB in
+                try String.fetchOne(rawDB, sql: "PRAGMA integrity_check")
+            }
+            XCTAssertEqual(integrity?.lowercased(), "ok")
+            let fkViolations: Int = try await migratedDB.executeTestRead { rawDB in
+                try Row.fetchAll(rawDB, sql: "PRAGMA foreign_key_check").count
+            }
+            XCTAssertEqual(fkViolations, 0)
+
+            let rawSnapshot = try await migratedDB.loadSessionSnapshot()
+            let snapshot = try XCTUnwrap(rawSnapshot)
+            XCTAssertEqual(snapshot.spaces.count, 1, "Untouched legacy Design & Reading Spaces must be pruned")
+            XCTAssertEqual(snapshot.spaces.first?.id, engID)
+            XCTAssertEqual(snapshot.spaces.first?.sortOrder, 0)
+            XCTAssertEqual(
+                snapshot.activeSpaceID,
+                engID,
+                "activeSpaceId pointing to pruned legacy Design must fall back to surviving Engineering"
+            )
+            XCTAssertEqual(snapshot.savedTabs.map(\.id), [engTab.id])
+            XCTAssertEqual(snapshot.selectedTabBySpace, [engID: engTab.id])
+
+            let engBookmarks = try await migratedDB.listBookmarks(spaceID: engID)
+            let engHistory = try await migratedDB.listRecentHistory(spaceID: engID, limit: 10)
+            let engSearch = try await migratedDB.searchHistory(spaceID: engID, query: "Engineering", limit: 10)
+            XCTAssertEqual(engBookmarks.count, 1)
+            XCTAssertEqual(engHistory.count, 1)
+            XCTAssertEqual(engSearch.count, 1)
+
+            try await migratedDB.closeStorage()
+        }
+    }
+
+    // MARK: - 34. Spaces Default Reduction: v6 Preserves Legacy Spaces Containing User Data or Renamed Titles
+
+    func testV6MigrationPreservesLegacySpacesContainingUserData() async throws {
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+        let readingID = BrowserSpace.readingID
+
+        // Case A: Design has user data (tab + bookmark + history), Reading is untouched -> preserve Design, prune Reading.
+        let caseAURL = makeDatabaseURL(name: "v6-preserve-design-with-data.sqlite")
+        let engTab = SavedTabRecord(id: UUID(), spaceID: engID, title: "Eng Start", url: nil, sortOrder: 0)
+        let designUserTab = SavedTabRecord(
+            id: UUID(),
+            spaceID: designID,
+            title: "Design Canvas",
+            url: "https://design.example.org/canvas",
+            sortOrder: 0
+        )
+        let readingBlankTab = SavedTabRecord(id: UUID(), spaceID: readingID, title: "Start Page", url: nil, sortOrder: 0)
+
+        do {
+            let v5DB = track(try BrowserDatabase(databaseURL: caseAURL, migrator: BrowserDatabase.makePreV6Migrator()))
+            try await v5DB.saveSessionSnapshot(
+                SessionSnapshot(
+                    spaces: Self.legacyThreeSpaces,
+                    globalPins: [],
+                    savedTabs: [engTab, designUserTab, readingBlankTab],
+                    selectedTabBySpace: [engID: engTab.id, designID: designUserTab.id, readingID: readingBlankTab.id],
+                    activeSpaceID: designID
+                )
+            )
+            _ = try await v5DB.upsertBookmark(
+                BookmarkRecord(spaceID: designID, title: "Design Tokens", url: "https://design.example.org/tokens")
+            )
+            try await v5DB.recordHistoryVisit(
+                spaceID: designID,
+                url: "https://design.example.org/canvas",
+                title: "Design Canvas",
+                visitedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+            try await v5DB.closeStorage()
+        }
+
+        do {
+            let dbA = track(try BrowserDatabase(databaseURL: caseAURL))
+            let rawSnapA = try await dbA.loadSessionSnapshot()
+            let snapA = try XCTUnwrap(rawSnapA)
+            XCTAssertEqual(snapA.spaces.map(\.id), [engID, designID])
+            XCTAssertEqual(snapA.spaces.map(\.sortOrder), [0, 1])
+            XCTAssertEqual(snapA.activeSpaceID, designID)
+            XCTAssertTrue(snapA.savedTabs.contains(where: { $0.id == designUserTab.id }))
+            XCTAssertFalse(snapA.savedTabs.contains(where: { $0.spaceID == readingID }))
+            let designBookmarks = try await dbA.listBookmarks(spaceID: designID)
+            let designHistory = try await dbA.listRecentHistory(spaceID: designID, limit: 10)
+            XCTAssertEqual(designBookmarks.count, 1)
+            XCTAssertEqual(designHistory.count, 1)
+            try await dbA.closeStorage()
+        }
+
+        // Case B: Design is untouched, Reading was renamed by user ("My Reading List") -> prune Design, preserve Reading & normalize sortOrder.
+        let caseBURL = makeDatabaseURL(name: "v6-preserve-renamed-reading.sqlite")
+        let renamedReading = BrowserSpace(
+            id: readingID,
+            name: "My Reading List",
+            dotColorHexDark: "#34D399",
+            dotColorHexLight: "#059669",
+            sortOrder: 2
+        )
+        let caseBSpaces = [
+            Self.legacyThreeSpaces[0],
+            Self.legacyThreeSpaces[1],
+            renamedReading,
+        ]
+        let caseBEngTab = SavedTabRecord(id: UUID(), spaceID: engID, title: "Start Page", url: nil, sortOrder: 0)
+        let caseBDesignBlank = SavedTabRecord(id: UUID(), spaceID: designID, title: "Start Page", url: nil, sortOrder: 0)
+        let caseBReadingBlank = SavedTabRecord(id: UUID(), spaceID: readingID, title: "Start Page", url: nil, sortOrder: 0)
+
+        do {
+            let v5DB = track(try BrowserDatabase(databaseURL: caseBURL, migrator: BrowserDatabase.makePreV6Migrator()))
+            try await v5DB.saveSessionSnapshot(
+                SessionSnapshot(
+                    spaces: caseBSpaces,
+                    globalPins: [],
+                    savedTabs: [caseBEngTab, caseBDesignBlank, caseBReadingBlank],
+                    selectedTabBySpace: [engID: caseBEngTab.id, designID: caseBDesignBlank.id, readingID: caseBReadingBlank.id],
+                    activeSpaceID: readingID
+                )
+            )
+            try await v5DB.closeStorage()
+        }
+
+        do {
+            let dbB = track(try BrowserDatabase(databaseURL: caseBURL))
+            let rawSnapB = try await dbB.loadSessionSnapshot()
+            let snapB = try XCTUnwrap(rawSnapB)
+            XCTAssertEqual(snapB.spaces.map(\.id), [engID, readingID])
+            XCTAssertEqual(snapB.spaces.map(\.name), ["Engineering", "My Reading List"])
+            XCTAssertEqual(snapB.spaces.map(\.sortOrder), [0, 1], "Remaining Spaces must have normalized sortOrder 0, 1")
+            XCTAssertEqual(snapB.activeSpaceID, readingID)
+            try await dbB.closeStorage()
+        }
+
+        // Case C: If only legacy Design exists (last remaining Space), v6 MUST NOT delete it.
+        let caseCURL = makeDatabaseURL(name: "v6-never-delete-last-space.sqlite")
+        do {
+            let v5DB = track(try BrowserDatabase(databaseURL: caseCURL, migrator: BrowserDatabase.makePreV6Migrator()))
+            try await v5DB.executeTestWrite { rawDB in
+                try rawDB.execute(
+                    sql: """
+                    INSERT INTO spaces(id, name, dotColorHexDark, dotColorHexLight, sortOrder)
+                    VALUES (?, 'Design', '#A78BFA', '#7C3AED', 1)
+                    """,
+                    arguments: [designID.uuidString]
+                )
+                try rawDB.execute(
+                    sql: "DELETE FROM spaces WHERE id = ?",
+                    arguments: [engID.uuidString]
+                )
+            }
+            try await v5DB.closeStorage()
+        }
+
+        do {
+            let dbC = track(try BrowserDatabase(databaseURL: caseCURL))
+            let remainingIDs: [String] = try await dbC.executeTestRead { rawDB in
+                try String.fetchAll(rawDB, sql: "SELECT id FROM spaces ORDER BY sortOrder ASC")
+            }
+            XCTAssertEqual(remainingIDs, [designID.uuidString], "v6 migration must never delete the last remaining Space")
+            try await dbC.closeStorage()
+        }
     }
 }

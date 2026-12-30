@@ -220,3 +220,7 @@ The following notice is reproduced from [GRDB.swift v7.12.1](https://github.com/
 > The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Start page wallpaper provenance
+
+On 30 December 2026 the owner approved public reuse of four Google Antigravity wallpaper designs in the source templates and native start page. See the [artwork inventory](ARTWORK.md#start-page-wallpapers) for the owner statement, applicable service terms, paths and checksums. No external image library or subscription is required. To withdraw these designs, revert the template and wallpaper integration together with its resource references to the [previous snapshot](https://github.com/Harshkhurdi/sequoia-browser/tree/6126e61ef981f50de0ef0a17361c300c47ca1d9a).

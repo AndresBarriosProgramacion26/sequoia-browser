@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 public struct ClassicTopChromeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let engine: BrowserEngine
     public let isDark: Bool
@@ -53,28 +54,58 @@ public struct ClassicTopChromeView: View {
     private var palette: SequoiaPaletteTokens { settings.paletteID.tokens }
     private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
     private var accentColor: Color { palette.accent(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
 
     public var body: some View {
+        let visibleTabs = engine.activeVisibleTabs
+
         VStack(spacing: 0) {
             // Row 1 (36pt): Traffic lights clearance + traditional horizontal tab strip + New Tab
-            HStack(spacing: 8) {
+            HStack(spacing: SequoiaSpacing.sm) {
                 WindowDragAreaView()
                     .frame(width: SequoiaLayoutMetrics.trafficLightsTopBarLeadingInset, height: 26)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(engine.activeVisibleTabs) { tab in
+                    HStack(spacing: 2) {
+                        ForEach(Array(visibleTabs.enumerated()), id: \.element.id) { index, tab in
                             classicTabItem(tab)
+
+                            if index + 1 < visibleTabs.count {
+                                let nextTab = visibleTabs[index + 1]
+                                let showSeparator = tab.id != engine.activeTabID
+                                    && nextTab.id != engine.activeTabID
+                                    && hoveredTabID != tab.id
+                                    && hoveredTabID != nextTab.id
+                                Rectangle()
+                                    .fill(showSeparator ? theme.subtleDivider.color : Color.clear)
+                                    .frame(
+                                        width: SequoiaChromePolishTokens.chromeGroupDividerWidth,
+                                        height: SequoiaChromePolishTokens.chromeTabSeparatorHeight
+                                    )
+                                    .accessibilityHidden(true)
+                            }
                         }
                     }
                     .padding(.vertical, 2)
+                    .padding(.trailing, 10)
                 }
+                .mask(
+                    HStack(spacing: 0) {
+                        Rectangle().fill(Color.black)
+                        LinearGradient(
+                            colors: [Color.black, Color.black.opacity(0.0)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 14)
+                    }
+                )
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 ChromeIconButton(
                     systemName: "plus",
-                    size: 24,
-                    iconSize: 13,
+                    size: 26,
+                    iconSize: 13.5,
                     isDark: isDark,
                     helpText: "New Tab (⌘T)",
                     accessibilityLabelText: "New Tab",
@@ -89,22 +120,12 @@ public struct ClassicTopChromeView: View {
                 .fill(theme.subtleDivider.color)
                 .frame(height: 1)
 
-            // Row 2 (38pt): Mono Brand Logo + Back/Forward/Reload | Centered 460pt Address Bar | Pin + Spaces + Private + Settings
+            // Row 2 (38pt): Back/Forward/Reload | Centered 460pt Address Bar | Grouped Utilities
             HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    BrandLogoView(
-                        logoID: settings.logoID,
-                        paletteID: settings.paletteID,
-                        isDark: isDark,
-                        variant: .mono,
-                        size: 15,
-                        monoColor: theme.textSecondary
-                    )
-                    .padding(.trailing, 4)
-
+                HStack(spacing: 2) {
                     ChromeIconButton(
                         systemName: "chevron.left",
-                        size: 24,
+                        size: 26,
                         iconSize: 12,
                         isDark: isDark,
                         isDisabled: !activeTab.effectiveCanGoBack,
@@ -117,7 +138,7 @@ public struct ClassicTopChromeView: View {
 
                     ChromeIconButton(
                         systemName: "chevron.right",
-                        size: 24,
+                        size: 26,
                         iconSize: 12,
                         isDark: isDark,
                         isDisabled: !activeTab.effectiveCanGoForward,
@@ -131,7 +152,7 @@ public struct ClassicTopChromeView: View {
                     if activeTab.isLoading {
                         ChromeIconButton(
                             systemName: "xmark",
-                            size: 24,
+                            size: 26,
                             iconSize: 11,
                             isDark: isDark,
                             helpText: "Stop Loading (⌘.)",
@@ -143,7 +164,7 @@ public struct ClassicTopChromeView: View {
                     } else {
                         ChromeIconButton(
                             systemName: "arrow.clockwise",
-                            size: 24,
+                            size: 26,
                             iconSize: 11.5,
                             isDark: isDark,
                             isDisabled: activeTab.isStartPage,
@@ -169,7 +190,8 @@ public struct ClassicTopChromeView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
+                    // Group A: Session / Downloads / Tab Pin & Private
                     if activeTab.isPrivate {
                         PrivateModePillView(
                             isDark: isDark,
@@ -201,7 +223,23 @@ public struct ClassicTopChromeView: View {
                         engine.togglePin(tabID: activeTab.id)
                     }
 
-                    if availableWidth >= 740 {
+                    ChromeIconButton(
+                        systemName: "eye.slash",
+                        size: 24,
+                        iconSize: 11.5,
+                        isDark: isDark,
+                        tintOverride: activeTab.isPrivate ? Color(hex: isDark ? "#C084FC" : "#7E22CE") : nil,
+                        helpText: "New Private Tab (⇧⌘N)",
+                        accessibilityLabelText: "New Private Tab",
+                        accessibilityID: "sequoia.classic.newPrivateTab"
+                    ) {
+                        engine.openNewPrivateTab()
+                    }
+
+                    chromeGroupDivider
+
+                    // Group B: Spaces
+                    if engine.spaces.count > 1 && availableWidth >= 740 {
                         HStack(spacing: 2) {
                             SpaceSwitcherDotsView(
                                 spaces: engine.spaces,
@@ -245,33 +283,34 @@ public struct ClassicTopChromeView: View {
                         )
                     }
 
-                    ChromeIconButton(
-                        systemName: "eye.slash",
-                        size: 24,
-                        iconSize: 11.5,
-                        isDark: isDark,
-                        tintOverride: activeTab.isPrivate ? Color(hex: isDark ? "#C084FC" : "#7E22CE") : nil,
-                        helpText: "New Private Tab (⇧⌘N)",
-                        accessibilityLabelText: "New Private Tab",
-                        accessibilityID: "sequoia.classic.newPrivateTab"
-                    ) {
-                        engine.openNewPrivateTab()
-                    }
+                    chromeGroupDivider
 
+                    // Group C: App Tools (Music + Settings)
                     if let musicController, let onOpenMusic {
-                        ChromeIconButton(
-                            systemName: "music.note",
-                            size: 24,
-                            iconSize: 12,
-                            isDark: isDark,
-                            tintOverride: musicController.isPlaying ? accentColor : nil,
-                            helpText: "Music Player (⇧⌘M)",
-                            accessibilityLabelText: musicController.isPlaying
-                                ? "Music Player, playing \(musicController.displayTitle)"
-                                : "Open Music Player",
-                            accessibilityID: "sequoia.classic.music",
-                            action: onOpenMusic
-                        )
+                        ZStack(alignment: .topTrailing) {
+                            ChromeIconButton(
+                                systemName: "music.note",
+                                size: 24,
+                                iconSize: 12,
+                                isDark: isDark,
+                                tintOverride: musicController.isPlaying ? accentColor : nil,
+                                helpText: "Music Player (⇧⌘M)",
+                                accessibilityLabelText: musicController.isPlaying
+                                    ? "Music Player, playing \(musicController.displayTitle)"
+                                    : "Open Music Player",
+                                accessibilityID: "sequoia.classic.music",
+                                action: onOpenMusic
+                            )
+
+                            if musicController.isPlaying && !musicController.isMuted {
+                                Circle()
+                                    .fill(accentColor)
+                                    .frame(width: 4.5, height: 4.5)
+                                    .padding(3)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     }
 
                     ChromeIconButton(
@@ -314,6 +353,17 @@ public struct ClassicTopChromeView: View {
         .accessibilityIdentifier("sequoia.chrome.classicTop")
     }
 
+    private var chromeGroupDivider: some View {
+        Rectangle()
+            .fill(theme.subtleDivider.color)
+            .frame(
+                width: SequoiaChromePolishTokens.chromeGroupDividerWidth,
+                height: SequoiaChromePolishTokens.chromeGroupDividerHeight
+            )
+            .padding(.horizontal, 2)
+            .accessibilityHidden(true)
+    }
+
     private func requestSpaceDeletion(_ space: BrowserSpace) {
         guard engine.canDeleteSpace, !isDeletingSpace else { return }
         Task { @MainActor in
@@ -324,6 +374,16 @@ public struct ClassicTopChromeView: View {
     private func classicTabItem(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == engine.activeTabID
         let isHovered = hoveredTabID == tab.id
+        let tabFill: Color = isActive
+            ? SequoiaChromePolishTokens.chromeActiveTabFill(isDark: isDark)
+            : (isHovered ? SequoiaChromePolishTokens.chromeHoverTabFill(isDark: isDark) : Color.clear)
+        let tabBorder: Color = isActive
+            ? SequoiaChromePolishTokens.chromeActiveTabBorder(isDark: isDark, increasedContrast: isHighContrast)
+            : Color.clear
+        let titleColor: Color = (isActive || isHovered)
+            ? theme.textPrimary
+            : theme.textSecondary.opacity(tab.isHibernated ? 0.68 : 1.0)
+        let titleWeight: Font.Weight = isActive ? .semibold : .medium
 
         return HStack(spacing: 6) {
             Button {
@@ -335,17 +395,14 @@ public struct ClassicTopChromeView: View {
                         logoID: settings.logoID,
                         paletteID: settings.paletteID,
                         isDark: isDark,
-                        size: 13
+                        size: 13,
+                        faviconCache: engine.faviconCache
                     )
 
                     if !tab.isPinned {
                         Text(tab.title)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(
-                                isActive || isHovered
-                                    ? theme.textPrimary
-                                    : theme.textSecondary.opacity(tab.isHibernated ? 0.68 : 1.0)
-                            )
+                            .font(.system(size: 11.5, weight: titleWeight))
+                            .foregroundStyle(titleColor)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -407,19 +464,8 @@ public struct ClassicTopChromeView: View {
         }
         .padding(.horizontal, tab.isPinned ? 0 : 10)
         .frame(width: tab.isPinned ? 34 : 162, height: 26)
-        .background(
-            radius.innerShape.fill(
-                isActive
-                    ? theme.classicActiveTabFill.color
-                    : (isHovered ? theme.controlFill.color : Color.clear)
-            )
-        )
-        .overlay(
-            radius.innerShape.strokeBorder(
-                isActive ? theme.controlActiveBorder.color : Color.clear,
-                lineWidth: 1
-            )
-        )
+        .background(radius.innerShape.fill(tabFill))
+        .overlay(radius.innerShape.strokeBorder(tabBorder, lineWidth: 1))
         .shadow(
             color: isActive && !isDark ? Color.black.opacity(0.06) : Color.clear,
             radius: 1.5,

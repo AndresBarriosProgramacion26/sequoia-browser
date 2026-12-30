@@ -317,7 +317,7 @@ private struct StubFileUploadChooser: FileUploadChoosing, Sendable {
 
 @MainActor
 final class Phase3WebKitFeaturesTests: XCTestCase {
-    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
 
     private var registriesToCleanup: [WebViewRegistry] = []
@@ -905,7 +905,8 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             url: "http://127.0.0.1:1/stale"
         )
         await engine.refreshSpaceMetadata()
-        XCTAssertEqual(engine.activeSpaceFavorites.count, 6)
+        XCTAssertEqual(engine.activeSpaceFavorites.count, FavoriteSlot.defaultSlotCount)
+        XCTAssertEqual(engine.activeSpaceFavorites.count, 12)
         XCTAssertTrue(engine.activeSpaceFavorites.allSatisfy(\.isEmpty))
         XCTAssertEqual(second.identity, .space(spaces[0].id))
     }
@@ -1972,13 +1973,21 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             )
         )
 
+        XCTAssertEqual(engine.spaces.count, 1, "Fresh isolated profile must default to 1 disposable Space")
         XCTAssertTrue(
             Set(engine.spaces.map(\.id)).isDisjoint(with: BrowserSpace.productionSeedIDs),
             "Isolated profile BrowserEngine must default to disposable Space UUIDs"
         )
 
         let disposableSpaceA = engine.spaces[0].id
-        let disposableSpaceB = engine.spaces[1].id
+        let createdSecondary = engine.createSpace(
+            name: "Isolated Secondary",
+            colorPreset: SpaceColorPreset.allPresets[1],
+            activate: false
+        )
+        let disposableSpaceB = createdSecondary?.id ?? UUID()
+        XCTAssertNotNil(createdSecondary)
+        XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(disposableSpaceB))
         let tabA = engine.openNewTab(
             in: .space(disposableSpaceA),
             url: URL(string: "http://127.0.0.1:1/isolated-a")!,

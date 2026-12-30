@@ -40,7 +40,7 @@ private struct Phase5ShellTestHostView: View {
 
 @MainActor
 final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
 
     private var fixtures: FixtureEnvironment!

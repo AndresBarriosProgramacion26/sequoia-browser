@@ -244,7 +244,7 @@ final class Phase4BlockingAndSpacesIntegrationTests: XCTestCase {
 
         let db = try makeTrackedDatabase(at: dbURL)
         let blocker = makeTrackedBlockerStore(at: blockerDir)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
         let spaceAID = spaces[0].id
         let spaceBID = spaces[1].id
 

@@ -33,7 +33,7 @@ private struct Phase2ShellTestHostView: View {
 
 @MainActor
 final class Phase2LayoutContinuityTests: XCTestCase {
-    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
 
     private var fixtures: FixtureEnvironment!

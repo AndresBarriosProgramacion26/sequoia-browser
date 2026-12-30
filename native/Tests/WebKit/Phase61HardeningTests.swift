@@ -87,7 +87,7 @@ private actor RecordingPhase61Storage: BrowserStorageManaging {
 
 @MainActor
 final class Phase61HardeningTests: XCTestCase {
-    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaces = BrowserSpace.makeMultiSpaceDisposableTestSeeds()
     private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
 
     private var registriesToCleanup: [WebViewRegistry] = []

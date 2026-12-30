@@ -336,6 +336,8 @@ public struct MusicEqualizerBarsView: View {
 @MainActor
 public struct SidebarMiniPlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let controller: MusicController
     public let settings: BrowserSettings
@@ -375,57 +377,62 @@ public struct SidebarMiniPlayerView: View {
     private var palette: SequoiaPaletteTokens { settings.paletteID.tokens }
     private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
     private var accentColor: Color { palette.accent(isDark: isDark) }
+    private var accentSoft: Color { palette.accentSoft(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
 
     private var cardShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: radius.innerCGFloat + 1, style: .continuous)
+        RoundedRectangle(cornerRadius: radius.innerCGFloat + 2, style: .continuous)
     }
 
     private var cardFill: Color {
-        if isDark {
-            return Color.white.opacity(isCardHovered ? 0.065 : 0.04)
-        } else {
-            return Color.black.opacity(isCardHovered ? 0.055 : 0.03)
-        }
+        isCardHovered ? theme.cardHoverFill.color : theme.cardFill.color
     }
 
     private var cardBorder: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+        if controller.isPlaying {
+            return accentColor.opacity(isHighContrast ? (isDark ? 0.55 : 0.48) : (isDark ? 0.28 : 0.24))
+        }
+        if isHighContrast {
+            return theme.controlFocusedBorder.color
+        }
+        return isCardHovered ? theme.cardHoverBorder.color : theme.cardBorder.color
     }
 
-    private var playButtonFill: Color {
-        if isDark {
-            return Color.white.opacity(isPlayButtonHovered ? 0.18 : 0.10)
-        } else {
-            return Color.black.opacity(isPlayButtonHovered ? 0.12 : 0.06)
+    private var playButtonBorder: Color {
+        if controller.isPlaying {
+            return accentColor.opacity(isHighContrast ? (isDark ? 0.55 : 0.48) : (isDark ? 0.35 : 0.30))
         }
+        return isHighContrast ? theme.controlActiveBorder.color : theme.controlBorder.color
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: SequoiaSpacing.sm) {
                 Button(action: onOpenPlayer) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: SequoiaSpacing.sm) {
                         SequoiaMusicArtworkView(
                             controller: controller,
-                            size: 28,
-                            cornerRadius: max(radius.innerCGFloat - 1, 4),
+                            size: 32,
+                            cornerRadius: max(radius.innerCGFloat - 1, 5),
                             isDark: isDark
                         )
+                        .fixedSize()
 
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: 1.5) {
                             Text(controller.displayTitle)
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: SequoiaTypography.footnote, weight: .semibold))
                                 .foregroundStyle(theme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
                             Text(controller.displayArtist)
-                                .font(.system(size: 10, weight: .regular))
+                                .font(.system(size: SequoiaTypography.caption, weight: .regular))
                                 .foregroundStyle(theme.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(0)
                     }
                     .contentShape(Rectangle())
                 }
@@ -442,16 +449,32 @@ public struct SidebarMiniPlayerView: View {
                 } label: {
                     ZStack {
                         Circle()
-                            .fill(playButtonFill)
-                            .frame(width: 24, height: 24)
+                            .fill(
+                                controller.isPlaying
+                                    ? accentSoft
+                                    : (isPlayButtonHovered ? theme.controlHoverFill.color : theme.controlFill.color)
+                            )
+
+                        if controller.isPlaying && isPlayButtonHovered {
+                            Circle()
+                                .fill(theme.controlHoverFill.color)
+                        }
+
+                        Circle()
+                            .strokeBorder(playButtonBorder, lineWidth: 0.75)
 
                         Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(theme.textPrimary)
                             .offset(x: controller.isPlaying ? 0 : 0.75)
                     }
+                    .frame(
+                        width: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        height: SequoiaOverlayMetrics.hudCompactButtonSize
+                    )
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .onHover { hovering in
                     isPlayButtonHovered = hovering
                 }
@@ -459,17 +482,27 @@ public struct SidebarMiniPlayerView: View {
                 .accessibilityLabel(controller.isPlaying ? "Pause music" : "Play music")
                 .accessibilityIdentifier("sequoia.music.miniPlayer.playPause")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, SequoiaSpacing.sm)
+            .padding(.top, SequoiaSpacing.sm)
+            .padding(.bottom, SequoiaSpacing.xs)
 
-            // Ultra-slim 2pt live progress hairline isolated in a leaf view (Hotspot #2)
+            // Fine 2.5pt progress capsule inset cleanly inside the card (leaf view — Hotspot #2)
             SidebarMiniPlayerProgressHairline(
                 controller: controller,
                 accentColor: accentColor,
-                isDark: isDark
+                trackColor: theme.subtleDivider.color
             )
+            .padding(.horizontal, SequoiaSpacing.sm)
+            .padding(.bottom, SequoiaSpacing.xs)
         }
-        .background(cardShape.fill(cardFill))
+        .background(
+            ZStack {
+                if reduceTransparency {
+                    cardShape.fill(theme.windowBackground)
+                }
+                cardShape.fill(cardFill)
+            }
+        )
         .clipShape(cardShape)
         .overlay(
             cardShape.strokeBorder(cardBorder, lineWidth: 1)
@@ -488,33 +521,35 @@ public struct SidebarMiniPlayerView: View {
     }
 }
 
-/// Isolated leaf subview so 1 Hz playback progress updates only invalidate the 2pt hairline.
+/// Isolated leaf subview so 1 Hz playback progress updates only invalidate the inset 2.5pt capsule.
 @MainActor
 private struct SidebarMiniPlayerProgressHairline: View {
     let controller: MusicController
     let accentColor: Color
-    let isDark: Bool
+    let trackColor: Color
 
     var body: some View {
         GeometryReader { proxy in
-            let trackColor = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05)
             let fillFraction: CGFloat = {
                 if controller.isIndefiniteStream {
                     return controller.isPlaying ? 1.0 : 0.0
                 }
-                return CGFloat(controller.activeProgressFraction)
+                return min(1.0, max(0.0, CGFloat(controller.activeProgressFraction)))
             }()
+            let fillWidth = min(proxy.size.width, max(0.0, proxy.size.width * fillFraction))
 
             ZStack(alignment: .leading) {
-                Rectangle()
+                Capsule(style: .continuous)
                     .fill(trackColor)
 
-                Rectangle()
-                    .fill(accentColor.opacity(controller.isIndefiniteStream ? 0.65 : 1.0))
-                    .frame(width: max(0, proxy.size.width * fillFraction))
+                if fillWidth > 0 {
+                    Capsule(style: .continuous)
+                        .fill(accentColor.opacity(controller.isIndefiniteStream ? 0.65 : 0.92))
+                        .frame(width: fillWidth)
+                }
             }
         }
-        .frame(height: 2)
+        .frame(height: 2.5)
         .accessibilityHidden(true)
     }
 }
