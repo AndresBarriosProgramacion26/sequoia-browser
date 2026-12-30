@@ -2088,6 +2088,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             defer: false
         )
         primaryBrowserWindow.isReleasedWhenClosed = false
+        primaryBrowserWindow.alphaValue = 0
         primaryBrowserWindow.orderBack(nil)
         defer { primaryBrowserWindow.close() }
 
@@ -2098,6 +2099,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             defer: false
         )
         secondaryBrowserWindow.isReleasedWhenClosed = false
+        secondaryBrowserWindow.alphaValue = 0
         secondaryBrowserWindow.orderBack(nil)
         defer { secondaryBrowserWindow.close() }
 
@@ -2108,6 +2110,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             defer: false
         )
         hiddenBrowserWindow.isReleasedWhenClosed = false
+        hiddenBrowserWindow.alphaValue = 0
         hiddenBrowserWindow.orderOut(nil)
         defer { hiddenBrowserWindow.close() }
 
@@ -2118,6 +2121,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             defer: false
         )
         borderlessPanel.isReleasedWhenClosed = false
+        borderlessPanel.alphaValue = 0
         borderlessPanel.orderBack(nil)
         defer { borderlessPanel.close() }
 
@@ -2128,6 +2132,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
             defer: false
         )
         busySheetWindow.isReleasedWhenClosed = false
+        busySheetWindow.alphaValue = 0
         busySheetWindow.stubAttachedSheet = borderlessPanel
         busySheetWindow.orderBack(nil)
         defer {
