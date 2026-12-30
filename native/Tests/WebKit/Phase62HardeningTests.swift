@@ -1,10 +1,71 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import SwiftUI
 import WebKit
 import XCTest
 @testable import SequoiaBrowser
+
+private final class MockFaviconURLProtocol: URLProtocol {
+    private struct State: Sendable {
+        var requestedURLs: [URL] = []
+        var handler: (@Sendable (URLRequest) -> (HTTPURLResponse, Data))?
+    }
+
+    private static let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    static func reset(handler: (@Sendable (URLRequest) -> (HTTPURLResponse, Data))? = nil) {
+        state.withLock { current in
+            current.requestedURLs.removeAll()
+            current.handler = handler
+        }
+    }
+
+    static func recordedURLs() -> [URL] {
+        state.withLock { $0.requestedURLs }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let handler = Self.state.withLock { current -> (@Sendable (URLRequest) -> (HTTPURLResponse, Data))? in
+            current.requestedURLs.append(url)
+            return current.handler
+        }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        let (response, data) = handler(request)
+        if (300...399).contains(response.statusCode),
+           let location = response.value(forHTTPHeaderField: "Location"),
+           let redirectURL = URL(string: location, relativeTo: url)?.absoluteURL
+        {
+            var redirectRequest = URLRequest(url: redirectURL)
+            redirectRequest.httpMethod = "GET"
+            client?.urlProtocol(self, wasRedirectedTo: redirectRequest, redirectResponse: response)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
 
 private final class AtomicObservationFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -1929,12 +1990,13 @@ final class Phase62HardeningTests: XCTestCase {
 
         // 4. FaviconCacheStore strictly ignores `isPrivate: true` and `runtime.isRunningTests == true`.
         let testFaviconCache = engine.faviconCache
+        let activeSpaceID = engine.activeSpaceID
         let initialRevision = testFaviconCache.cacheRevision
-        testFaviconCache.loadIconIfNeeded(forURLString: "https://example.test/", isPrivate: false)
-        testFaviconCache.loadIconIfNeeded(forURLString: "https://private.example.test/", isPrivate: true)
+        testFaviconCache.loadIconIfNeeded(forURLString: "https://example.test/", spaceID: activeSpaceID, isPrivate: false)
+        testFaviconCache.loadIconIfNeeded(forURLString: "https://private.example.test/", spaceID: activeSpaceID, isPrivate: true)
         try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://example.test/"))
-        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://private.example.test/"))
+        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://example.test/", spaceID: activeSpaceID))
+        XCTAssertNil(testFaviconCache.cachedImage(forURLString: "https://private.example.test/", spaceID: activeSpaceID))
         XCTAssertEqual(
             testFaviconCache.cacheRevision,
             initialRevision,
@@ -1949,14 +2011,439 @@ final class Phase62HardeningTests: XCTestCase {
         XCTAssertFalse(nonTestIsolatedRuntime.isRunningTests)
         let isolatedFaviconCache = FaviconCacheStore(runtime: nonTestIsolatedRuntime)
         let isolatedInitialRev = isolatedFaviconCache.cacheRevision
-        isolatedFaviconCache.loadIconIfNeeded(forURLString: "http://127.0.0.1:1/private-site", isPrivate: true)
+        isolatedFaviconCache.loadIconIfNeeded(
+            forURLString: "https://example.com/private-site",
+            spaceID: activeSpaceID,
+            isPrivate: true
+        )
         try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertNil(isolatedFaviconCache.cachedImage(forURLString: "http://127.0.0.1:1/private-site"))
+        XCTAssertNil(isolatedFaviconCache.cachedImage(forURLString: "https://example.com/private-site", spaceID: activeSpaceID))
         XCTAssertEqual(
             isolatedFaviconCache.cacheRevision,
             isolatedInitialRev,
             "Private browsing must never fetch or cache favicons even outside test runtime"
         )
         isolatedFaviconCache.clearAll()
+        await isolatedFaviconCache.flushPendingDiskOperations()
+    }
+
+    private static func makeSyntheticFaviconPNG(width: Int = 32, height: Int = 32, fillByte: UInt8 = 180) -> Data {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: width * 4,
+            bitsPerPixel: 32
+        )!
+        if let ptr = rep.bitmapData {
+            let totalBytes = width * height * 4
+            for i in stride(from: 0, to: totalBytes, by: 4) {
+                ptr[i] = fillByte
+                ptr[i + 1] = 120
+                ptr[i + 2] = 220
+                ptr[i + 3] = 255
+            }
+        }
+        return rep.representation(using: .png, properties: [:])!
+    }
+
+    func testPhase64FaviconCacheSSRFBlockingCrossOriginLinkFilteringAndRedirectValidation() async throws {
+        // 1. SSRF / private / loopback / obfuscated IP blocking.
+        let blockedHosts = [
+            "localhost",
+            "foo.local",
+            "127.0.0.1",
+            "127.42.0.1",
+            "::1",
+            "169.254.169.254",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "0.0.0.0",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "2130706433",
+            "0177.0.0.1",
+        ]
+        for host in blockedHosts {
+            XCTAssertTrue(
+                FaviconCacheStore.isBlockedHostOrIP(host),
+                "Expected SSRF/private/loopback host '\(host)' to be blocked"
+            )
+        }
+
+        let allowedHosts = [
+            "example.com",
+            "172.15.0.1",
+            "172.32.0.1",
+            "93.184.216.34",
+        ]
+        for host in allowedHosts {
+            XCTAssertFalse(
+                FaviconCacheStore.isBlockedHostOrIP(host),
+                "Expected public host '\(host)' to be allowed"
+            )
+        }
+
+        // 2. HTML `<link>` candidate parsing strictly enforces same-origin & public URLs.
+        let baseURL = URL(string: "https://example.com/")!
+        let html = """
+        <html><head>
+            <link rel="apple-touch-icon" sizes="180x180" href="https://tracker.evil/icon.png">
+            <link rel="icon" sizes="192x192" href="http://example.com/downgrade.png">
+            <link rel="icon" sizes="192x192" href="https://user:pass@example.com/creds.png">
+            <link rel="icon" sizes="192x192" href="http://127.0.0.1/loopback.png">
+            <link rel="icon" sizes="192x192" href="http://192.168.1.1/lan.png">
+            <link rel="icon" sizes="64x64" href="/assets/icon-64.png">
+            <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-custom.png">
+        </head></html>
+        """
+        let candidates = FaviconCacheStore.parseRankedIconCandidates(fromHTML: html, baseURL: baseURL)
+        XCTAssertEqual(
+            candidates.map(\.absoluteString),
+            [
+                "https://example.com/apple-touch-custom.png",
+                "https://example.com/assets/icon-64.png",
+            ],
+            "Cross-origin, HTTPS->HTTP downgrade, credentialed, and loopback/RFC1918 icon links must be dropped"
+        )
+
+        // 3. Mock URLProtocol redirect validation tests (same-origin OK, cross-origin/SSRF blocked, >3 hops blocked).
+        let pngData = Self.makeSyntheticFaviconPNG(width: 48, height: 48)
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [MockFaviconURLProtocol.self]
+        let store = FaviconCacheStore(
+            runtime: runtime,
+            customSessionConfiguration: mockConfig,
+            allowNetworkInTests: true
+        )
+        defer {
+            MockFaviconURLProtocol.reset()
+            store.clearAll()
+        }
+
+        let spaceID = Self.sharedDisposableSpaces[0].id
+
+        MockFaviconURLProtocol.reset { request in
+            let url = request.url!
+            let host = url.host?.lowercased() ?? ""
+            let path = url.path
+
+            // (a) Same-origin 302 redirect succeeds.
+            if host == "redirect-ok.example.com" {
+                if path == "/apple-touch-icon.png" {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 302,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Location": "/assets/icon.png"]
+                    )!
+                    return (resp, Data())
+                }
+                if path == "/assets/icon.png" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (resp, pngData)
+                }
+            }
+
+            // (b) Cross-origin tracker redirect MUST be blocked with zero request to tracker.evil.
+            if host == "redirect-evil.example.com" {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "https://tracker.evil/icon.png"]
+                )!
+                return (resp, Data())
+            }
+
+            // (c) Loopback redirect MUST be blocked with zero request to 127.0.0.1.
+            if host == "redirect-loopback.example.com" {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "http://127.0.0.1/secret"]
+                )!
+                return (resp, Data())
+            }
+
+            // (d) Cloud metadata redirect MUST be blocked with zero request to 169.254.169.254.
+            if host == "redirect-meta.example.com" {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "http://169.254.169.254/latest/meta-data/"]
+                )!
+                return (resp, Data())
+            }
+
+            // (e) > 3 redirect hops MUST be rejected (4th redirect blocked before reaching /hop4.png).
+            if host == "redirect-chain.example.com" {
+                if path == "/apple-touch-icon.png" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "/hop1"])!
+                    return (resp, Data())
+                }
+                if path == "/hop1" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "/hop2"])!
+                    return (resp, Data())
+                }
+                if path == "/hop2" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "/hop3"])!
+                    return (resp, Data())
+                }
+                if path == "/hop3" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "/hop4.png"])!
+                    return (resp, Data())
+                }
+                if path == "/hop4.png" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (resp, pngData)
+                }
+            }
+
+            let notFound = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (notFound, Data())
+        }
+
+        // (a) Same-origin 302 succeeds & caches image in memory and on disk.
+        store.loadIconIfNeeded(forURLString: "https://redirect-ok.example.com/page", spaceID: spaceID, isPrivate: false)
+        let okDeadline = Date().addingTimeInterval(3.0)
+        while Date() < okDeadline && store.cachedImage(forURLString: "https://redirect-ok.example.com/page", spaceID: spaceID) == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(
+            store.cachedImage(forURLString: "https://redirect-ok.example.com/page", spaceID: spaceID),
+            "Same-origin 302 redirect should succeed and cache normalized PNG"
+        )
+        await store.flushPendingDiskOperations()
+        let cachedDiskPath = FaviconCacheStore.diskCacheFileURL(
+            rootDirectoryURL: store.cacheDirectoryURL,
+            spaceID: spaceID,
+            host: "redirect-ok.example.com"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cachedDiskPath.path))
+
+        // (b, c, d, e) Unsafe & excessive redirects must fail without touching forbidden targets.
+        store.loadIconIfNeeded(forURLString: "https://redirect-evil.example.com/", spaceID: spaceID, isPrivate: false)
+        store.loadIconIfNeeded(forURLString: "https://redirect-loopback.example.com/", spaceID: spaceID, isPrivate: false)
+        store.loadIconIfNeeded(forURLString: "https://redirect-meta.example.com/", spaceID: spaceID, isPrivate: false)
+        store.loadIconIfNeeded(forURLString: "https://redirect-chain.example.com/", spaceID: spaceID, isPrivate: false)
+        try? await Task.sleep(for: .milliseconds(350))
+        await store.flushPendingDiskOperations()
+
+        XCTAssertNil(store.cachedImage(forURLString: "https://redirect-evil.example.com/", spaceID: spaceID))
+        XCTAssertNil(store.cachedImage(forURLString: "https://redirect-loopback.example.com/", spaceID: spaceID))
+        XCTAssertNil(store.cachedImage(forURLString: "https://redirect-meta.example.com/", spaceID: spaceID))
+        XCTAssertNil(store.cachedImage(forURLString: "https://redirect-chain.example.com/", spaceID: spaceID))
+
+        let allRequested = MockFaviconURLProtocol.recordedURLs()
+        XCTAssertFalse(
+            allRequested.contains(where: { $0.host?.lowercased() == "tracker.evil" }),
+            "Cross-origin redirect target must never be requested"
+        )
+        XCTAssertFalse(
+            allRequested.contains(where: { $0.host == "127.0.0.1" }),
+            "Loopback SSRF redirect target must never be requested"
+        )
+        XCTAssertFalse(
+            allRequested.contains(where: { $0.host == "169.254.169.254" }),
+            "Link-local metadata SSRF redirect target must never be requested"
+        )
+        XCTAssertFalse(
+            allRequested.contains(where: { $0.path == "/hop4.png" }),
+            "Redirect chain exceeding 3 hops must stop before hop 4"
+        )
+
+        store.clearAll()
+        await store.flushPendingDiskOperations()
+    }
+
+    func testPhase64FaviconCachePerSpaceIsolationClearSpaceAndDeleteSpaceCleanup() async throws {
+        let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let registry = makeTrackedRegistry(runtime: runtime)
+        let spaces = Self.sharedDisposableSpaces
+        let spaceA = spaces[0].id
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces, activeSpaceID: spaceA),
+                registry: registry
+            )
+        )
+        let spaceB = try XCTUnwrap(
+            engine.createSpace(
+                name: "Favicon Isolation Space",
+                colorPreset: SpaceColorPreset.allPresets[2],
+                activate: false
+            )
+        ).id
+        defer {
+            engine.faviconCache.clearAll()
+        }
+
+        let pngA = Self.makeSyntheticFaviconPNG(width: 32, height: 32, fillByte: 200)
+        let pngB = Self.makeSyntheticFaviconPNG(width: 32, height: 32, fillByte: 90)
+
+        await engine.faviconCache.seedDiskAndMemoryForTests(pngData: pngA, host: "example.com", spaceID: spaceA)
+        await engine.faviconCache.seedDiskAndMemoryForTests(pngData: pngB, host: "swift.org", spaceID: spaceB)
+
+        // Seed a legacy unpartitioned root PNG directly inside `FaviconCache/` to verify cleanup.
+        let legacyRootFile = engine.faviconCache.cacheDirectoryURL.appendingPathComponent("legacy-unpartitioned.png")
+        try pngA.write(to: legacyRootFile, options: .atomic)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyRootFile.path))
+
+        // Verify strict per-Space read isolation.
+        XCTAssertNotNil(engine.faviconCache.cachedImage(forURLString: "https://example.com/", spaceID: spaceA))
+        XCTAssertNil(engine.faviconCache.cachedImage(forURLString: "https://example.com/", spaceID: spaceB))
+        XCTAssertNotNil(engine.faviconCache.cachedImage(forURLString: "https://swift.org/", spaceID: spaceB))
+        XCTAssertNil(engine.faviconCache.cachedImage(forURLString: "https://swift.org/", spaceID: spaceA))
+
+        let fileA = FaviconCacheStore.diskCacheFileURL(
+            rootDirectoryURL: engine.faviconCache.cacheDirectoryURL,
+            spaceID: spaceA,
+            host: "example.com"
+        )
+        let fileB = FaviconCacheStore.diskCacheFileURL(
+            rootDirectoryURL: engine.faviconCache.cacheDirectoryURL,
+            spaceID: spaceB,
+            host: "swift.org"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileA.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
+
+        // Clearing Space A site data wipes Space A memory + disk directory + legacy root PNG, leaving Space B intact.
+        _ = await engine.clearCurrentSpaceData(
+            spaceID: spaceA,
+            scope: DataClearingScope(
+                clearHistory: false,
+                clearSiteData: true,
+                clearDownloads: false,
+                clearBookmarksAndFavorites: false,
+                clearSavedTabsAndPins: false
+            )
+        )
+        await engine.faviconCache.flushPendingDiskOperations()
+
+        XCTAssertNil(engine.faviconCache.cachedImage(forURLString: "https://example.com/", spaceID: spaceA))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileA.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyRootFile.path))
+        XCTAssertNotNil(engine.faviconCache.cachedImage(forURLString: "https://swift.org/", spaceID: spaceB))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
+
+        // Deleting Space B wipes Space B memory + disk directory completely.
+        let deletion = await engine.deleteSpaceConfirmed(id: spaceB)
+        XCTAssertTrue(deletion.succeeded)
+        await engine.faviconCache.flushPendingDiskOperations()
+
+        XCTAssertNil(engine.faviconCache.cachedImage(forURLString: "https://swift.org/", spaceID: spaceB))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileB.path))
+        let spaceBDir = FaviconCacheStore.spaceDirectoryURL(
+            rootDirectoryURL: engine.faviconCache.cacheDirectoryURL,
+            spaceID: spaceB
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: spaceBDir.path))
+    }
+
+    func testPhase64FaviconCacheOnDiskLRUEvictionCountAndByteCaps() async throws {
+        let png = Self.makeSyntheticFaviconPNG(width: 32, height: 32, fillByte: 150)
+        let spaceID = Self.sharedDisposableSpaces[0].id
+
+        func listDiskPNGs(under root: URL) -> [URL] {
+            guard let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return []
+            }
+            var found: [URL] = []
+            for case let url as URL in enumerator where url.pathExtension.lowercased() == "png" {
+                found.append(url)
+            }
+            return found
+        }
+
+        // Part A: File-count LRU cap (`maxDiskFileCount: 3`), preserving touched hot host #1.
+        let countRuntime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let countStore = FaviconCacheStore(
+            runtime: countRuntime,
+            maxDiskFileCount: 3,
+            maxDiskTotalBytes: 100_000
+        )
+        defer { countStore.clearAll() }
+
+        let baseTime = Date().addingTimeInterval(-600)
+        await countStore.seedDiskAndMemoryForTests(pngData: png, host: "h1.example.com", spaceID: spaceID, modificationDate: baseTime)
+        await countStore.seedDiskAndMemoryForTests(pngData: png, host: "h2.example.com", spaceID: spaceID, modificationDate: baseTime.addingTimeInterval(60))
+        await countStore.seedDiskAndMemoryForTests(pngData: png, host: "h3.example.com", spaceID: spaceID, modificationDate: baseTime.addingTimeInterval(120))
+
+        // Touch `h1.example.com` via disk read so its mtime refreshes to `now` (hot under LRU).
+        let readH1 = await countStore.touchDiskEntryForTests(host: "h1.example.com", spaceID: spaceID)
+        XCTAssertNotNil(readH1)
+
+        await countStore.seedDiskAndMemoryForTests(pngData: png, host: "h4.example.com", spaceID: spaceID, modificationDate: baseTime.addingTimeInterval(180))
+        await countStore.seedDiskAndMemoryForTests(pngData: png, host: "h5.example.com", spaceID: spaceID, modificationDate: baseTime.addingTimeInterval(240))
+        await countStore.flushPendingDiskOperations()
+
+        let remainingCountFiles = listDiskPNGs(under: countStore.cacheDirectoryURL)
+        XCTAssertEqual(remainingCountFiles.count, 3, "Disk file count must never exceed maxDiskFileCount")
+
+        let fileH1 = FaviconCacheStore.diskCacheFileURL(rootDirectoryURL: countStore.cacheDirectoryURL, spaceID: spaceID, host: "h1.example.com")
+        let fileH2 = FaviconCacheStore.diskCacheFileURL(rootDirectoryURL: countStore.cacheDirectoryURL, spaceID: spaceID, host: "h2.example.com")
+        let fileH3 = FaviconCacheStore.diskCacheFileURL(rootDirectoryURL: countStore.cacheDirectoryURL, spaceID: spaceID, host: "h3.example.com")
+        let fileH4 = FaviconCacheStore.diskCacheFileURL(rootDirectoryURL: countStore.cacheDirectoryURL, spaceID: spaceID, host: "h4.example.com")
+        let fileH5 = FaviconCacheStore.diskCacheFileURL(rootDirectoryURL: countStore.cacheDirectoryURL, spaceID: spaceID, host: "h5.example.com")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileH1.path), "Touched hot host h1 must survive LRU eviction")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileH2.path), "Oldest untouched host h2 must be evicted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileH3.path), "Second-oldest untouched host h3 must be evicted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileH4.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileH5.path))
+
+        countStore.clearAll()
+        await countStore.flushPendingDiskOperations()
+
+        // Part B: Byte-budget LRU cap (`maxDiskTotalBytes` fits at most 2 PNGs).
+        let byteCap = Int64(png.count * 2 + 16)
+        let byteRuntime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
+        let byteStore = FaviconCacheStore(
+            runtime: byteRuntime,
+            maxDiskFileCount: 10,
+            maxDiskTotalBytes: byteCap
+        )
+        defer { byteStore.clearAll() }
+
+        for idx in 1...4 {
+            await byteStore.seedDiskAndMemoryForTests(
+                pngData: png,
+                host: "byte\(idx).example.com",
+                spaceID: spaceID,
+                modificationDate: baseTime.addingTimeInterval(TimeInterval(idx * 60))
+            )
+        }
+        await byteStore.flushPendingDiskOperations()
+
+        let remainingByteFiles = listDiskPNGs(under: byteStore.cacheDirectoryURL)
+        let totalBytes = remainingByteFiles.reduce(Int64(0)) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + Int64(size)
+        }
+        XCTAssertLessThanOrEqual(totalBytes, byteCap, "Total on-disk favicon bytes must stay within maxDiskTotalBytes")
+        XCTAssertEqual(remainingByteFiles.count, 2)
+
+        byteStore.clearAll()
+        await byteStore.flushPendingDiskOperations()
     }
 }
