@@ -24,14 +24,56 @@ public struct DownloadFilenameSanitizer: Sendable {
     }
 }
 
+internal enum FilePanelHostResolution {
+    /// Selects the best visible, main-capable, sheet-free browser window for `beginSheetModal(for:)`.
+    /// Prefers `keyWindow`, then `mainWindow`, then the first eligible window in `windows`.
+    @MainActor
+    static func resolveSheetHostWindow(
+        keyWindow: NSWindow? = NSApp?.keyWindow,
+        mainWindow: NSWindow? = NSApp?.mainWindow,
+        windows: [NSWindow] = NSApp?.windows ?? []
+    ) -> NSWindow? {
+        func isEligible(_ window: NSWindow?) -> Bool {
+            guard let window else { return false }
+            return window.isVisible && window.canBecomeMain && window.attachedSheet == nil
+        }
+        if isEligible(keyWindow) { return keyWindow }
+        if isEligible(mainWindow) { return mainWindow }
+        return windows.first(where: { isEligible($0) })
+    }
+}
+
 /// System `NSSavePanel` destination chooser.
+/// Presents non-blocking window-attached sheets via `beginSheetModal(for:)` whenever an eligible
+/// visible browser window is available, falling back to `runModal()` only if no host window exists.
 /// In hosted test runs (`runtime.isRunningTests == true`), returns `nil` safely unless a test
 /// injects its own `DownloadDestinationChoosing` double.
 public struct SystemDownloadDestinationChooser: DownloadDestinationChoosing, Sendable {
+    internal typealias HostWindowProvider = @MainActor @Sendable () -> NSWindow?
+    internal typealias SavePanelPresenter = @MainActor @Sendable (NSSavePanel, NSWindow?) async -> URL?
+
     private let runtime: RuntimeEnvironment
+    private let hostWindowProvider: HostWindowProvider
+    private let presenter: SavePanelPresenter
 
     public init(runtime: RuntimeEnvironment = RuntimeEnvironment.detect()) {
         self.runtime = runtime
+        self.hostWindowProvider = { FilePanelHostResolution.resolveSheetHostWindow() }
+        self.presenter = { panel, hostWindow in
+            await Self.defaultPresent(panel: panel, hostWindow: hostWindow)
+        }
+    }
+
+    internal init(
+        runtime: RuntimeEnvironment = RuntimeEnvironment.detect(),
+        hostWindowProvider: HostWindowProvider? = nil,
+        presenter: @escaping SavePanelPresenter
+    ) {
+        self.runtime = runtime
+        self.hostWindowProvider = hostWindowProvider ?? {
+            FilePanelHostResolution.resolveSheetHostWindow()
+        }
+        self.presenter = presenter
     }
 
     @MainActor
@@ -48,7 +90,13 @@ public struct SystemDownloadDestinationChooser: DownloadDestinationChoosing, Sen
             panel.message = "Private browsing: saved files remain on disk after closing this session."
         }
 
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+        let hostWindow = hostWindowProvider()
+        return await presenter(panel, hostWindow)
+    }
+
+    @MainActor
+    private static func defaultPresent(panel: NSSavePanel, hostWindow: NSWindow?) async -> URL? {
+        if let window = hostWindow {
             return await withCheckedContinuation { continuation in
                 panel.beginSheetModal(for: window) { response in
                     continuation.resume(returning: response == .OK ? panel.url : nil)
@@ -62,13 +110,36 @@ public struct SystemDownloadDestinationChooser: DownloadDestinationChoosing, Sen
 }
 
 /// System `NSOpenPanel` file upload chooser.
+/// Presents non-blocking window-attached sheets via `beginSheetModal(for:)` whenever an eligible
+/// visible browser window is available, falling back to `runModal()` only if no host window exists.
 /// In hosted test runs (`runtime.isRunningTests == true`), returns `nil` safely unless a test
 /// injects its own `FileUploadChoosing` double.
 public struct SystemFileUploadChooser: FileUploadChoosing, Sendable {
+    internal typealias HostWindowProvider = @MainActor @Sendable () -> NSWindow?
+    internal typealias OpenPanelPresenter = @MainActor @Sendable (NSOpenPanel, NSWindow?) async -> [URL]?
+
     private let runtime: RuntimeEnvironment
+    private let hostWindowProvider: HostWindowProvider
+    private let presenter: OpenPanelPresenter
 
     public init(runtime: RuntimeEnvironment = RuntimeEnvironment.detect()) {
         self.runtime = runtime
+        self.hostWindowProvider = { FilePanelHostResolution.resolveSheetHostWindow() }
+        self.presenter = { panel, hostWindow in
+            await Self.defaultPresent(panel: panel, hostWindow: hostWindow)
+        }
+    }
+
+    internal init(
+        runtime: RuntimeEnvironment = RuntimeEnvironment.detect(),
+        hostWindowProvider: HostWindowProvider? = nil,
+        presenter: @escaping OpenPanelPresenter
+    ) {
+        self.runtime = runtime
+        self.hostWindowProvider = hostWindowProvider ?? {
+            FilePanelHostResolution.resolveSheetHostWindow()
+        }
+        self.presenter = presenter
     }
 
     @MainActor
@@ -83,7 +154,13 @@ public struct SystemFileUploadChooser: FileUploadChoosing, Sendable {
         panel.canChooseFiles = true
         panel.resolvesAliases = true
 
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+        let hostWindow = hostWindowProvider()
+        return await presenter(panel, hostWindow)
+    }
+
+    @MainActor
+    private static func defaultPresent(panel: NSOpenPanel, hostWindow: NSWindow?) async -> [URL]? {
+        if let window = hostWindow {
             return await withCheckedContinuation { continuation in
                 panel.beginSheetModal(for: window) { response in
                     continuation.resume(returning: response == .OK ? panel.urls : nil)
