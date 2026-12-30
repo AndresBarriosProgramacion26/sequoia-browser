@@ -6,6 +6,7 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
     case openFailure(kind: DatabaseFailureKind, message: String)
     case corruptDatabase(String)
     case walModeUnavailable(String)
+    case synchronousModeInvalid(Int)
     case foreignKeysDisabled
     case corruptBackupFailed(String)
     case invalidRecord(String)
@@ -18,7 +19,7 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
             return .confirmedCorruption
         case .corruptBackupFailed:
             return .backupFailed
-        case .walModeUnavailable, .foreignKeysDisabled, .invalidRecord:
+        case .walModeUnavailable, .synchronousModeInvalid, .foreignKeysDisabled, .invalidRecord:
             return .migrationOrSchemaFailure
         }
     }
@@ -31,6 +32,8 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
             return "Database integrity check failed: \(detail)"
         case .walModeUnavailable(let mode):
             return "SQLite WAL journal mode is unavailable (observed: \(mode))."
+        case .synchronousModeInvalid(let observed):
+            return "SQLite FULL synchronous durability mode could not be enabled (observed: \(observed))."
         case .foreignKeysDisabled:
             return "SQLite foreign key enforcement could not be enabled."
         case .corruptBackupFailed(let detail):
@@ -41,10 +44,26 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+/// Result of `PRAGMA wal_checkpoint(TRUNCATE)` on a SQLite WAL connection (A146).
+public struct WALCheckpointReport: Sendable, Equatable {
+    public let busy: Int
+    public let logFrames: Int
+    public let checkpointedFrames: Int
+
+    public var isBlockedByBusyReader: Bool { busy != 0 }
+
+    public init(busy: Int, logFrames: Int, checkpointedFrames: Int) {
+        self.busy = busy
+        self.logFrames = logFrames
+        self.checkpointedFrames = checkpointedFrames
+    }
+}
+
 /// GRDB-backed asynchronous SQLite storage engine implementing Storage Contract B.
 ///
 /// Guarantees:
-/// - `DatabasePool` in WAL mode with `PRAGMA foreign_keys = ON` enforced on every connection.
+/// - `DatabasePool` in WAL mode with `PRAGMA synchronous = FULL` (set and verified after GRDB
+///   initialization) and `PRAGMA foreign_keys = ON` enforced on every connection.
 /// - All SQLite reads and writes execute asynchronously off `@MainActor`.
 /// - Transactional FTS5 index maintenance (`history_fts`, `bookmark_fts`) inside the same write
 ///   transaction as base-table mutations, without SQLite triggers or `trusted_schema`.
@@ -56,6 +75,7 @@ public enum BrowserDatabaseError: Error, Sendable, Equatable, LocalizedError {
 public actor BrowserDatabase: BrowserStorageManaging {
     public let databaseURL: URL
     public let recoveryNotice: DatabaseRecoveryNotice?
+    public private(set) var lastCheckpointReport: WALCheckpointReport?
 
     private let dbPool: DatabasePool
     private var isClosed = false
@@ -261,11 +281,41 @@ public actor BrowserDatabase: BrowserStorageManaging {
     }
 
     /// Builds the full production `DatabaseMigrator` (`v1_initial_schema`, `v2_fts_backfill`,
-    /// `v3_saved_tabs_is_pinned`, `v4_phase4_site_exceptions`) with optional additional migrations
-    /// (used in tests for rollback verification).
+    /// `v3_saved_tabs_is_pinned`, `v4_phase4_site_exceptions`, `v5_phase61_site_permissions`)
+    /// with optional additional migrations (used in tests for rollback verification).
     public static func makeMigrator(
         extraMigrations: [(String, @Sendable (Database) throws -> Void)] = []
     ) -> DatabaseMigrator {
+        var migrator = makePreV5Migrator()
+
+        // Phase 6.1 (A94): Per-Space, per-secure-origin camera/microphone site permissions.
+        migrator.registerMigration("v5_phase61_site_permissions", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: """
+                CREATE TABLE site_media_permissions (
+                    spaceId TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL,
+                    resource TEXT NOT NULL CHECK(resource IN ('camera','microphone','cameraAndMicrophone')),
+                    decision TEXT NOT NULL CHECK(decision IN ('ask','allowOnce','allow','deny')),
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (spaceId, origin, resource)
+                )
+                """)
+            try db.execute(sql: """
+                CREATE INDEX idx_site_media_permissions_space
+                ON site_media_permissions(spaceId)
+                """)
+        }
+
+        for (identifier, migration) in extraMigrations {
+            migrator.registerMigration(identifier, foreignKeyChecks: .immediate, migrate: migration)
+        }
+
+        return migrator
+    }
+
+    /// Builds a migrator containing production migrations `v1` through `v4` (omitting
+    /// `v5_phase61_site_permissions`) for testing populated prior-version upgrades (A124).
+    internal static func makePreV5Migrator() -> DatabaseMigrator {
         var migrator = makeSchemaOnlyMigrator()
 
         migrator.registerMigration("v2_fts_backfill", foreignKeyChecks: .immediate) { db in
@@ -300,10 +350,6 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 CREATE INDEX idx_site_exceptions_space
                 ON site_exceptions(spaceId)
                 """)
-        }
-
-        for (identifier, migration) in extraMigrations {
-            migrator.registerMigration(identifier, foreignKeyChecks: .immediate, migrate: migration)
         }
 
         return migrator
@@ -580,7 +626,28 @@ public actor BrowserDatabase: BrowserStorageManaging {
                 throw BrowserDatabaseError.foreignKeysDisabled
             }
 
+            // A146: GRDB's DatabasePool.init runs `setUpWALMode()` AFTER `prepareDatabase`,
+            // setting writer `synchronous = NORMAL` (1). Explicitly restore and verify
+            // `PRAGMA synchronous = FULL` (2) on the writer connection so committed user data
+            // preserves abrupt-power-loss and OS-crash durability.
+            let syncBeforeMigration: Int = try pool.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA synchronous = FULL")
+                return try Int.fetchOne(db, sql: "PRAGMA synchronous") ?? -1
+            }
+            guard syncBeforeMigration == 2 else {
+                throw BrowserDatabaseError.synchronousModeInvalid(syncBeforeMigration)
+            }
+
             try migrator.migrate(pool)
+
+            // Re-verify FULL synchronous mode persists after migrations complete.
+            let syncAfterMigration: Int = try pool.writeWithoutTransaction { db in
+                try Int.fetchOne(db, sql: "PRAGMA synchronous") ?? -1
+            }
+            guard syncAfterMigration == 2 else {
+                throw BrowserDatabaseError.synchronousModeInvalid(syncAfterMigration)
+            }
+
             return pool
         } catch {
             try? pool.close()
@@ -1060,6 +1127,10 @@ public actor BrowserDatabase: BrowserStorageManaging {
             if !snapshot.spaces.isEmpty {
                 let persistedSpaceIDStrings = Set(persistedSpaceIDs.map(\.uuidString))
                 let existingSpaceIDs = try String.fetchAll(db, sql: "SELECT id FROM spaces")
+                let sitePermissionsTableExists = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'site_media_permissions' LIMIT 1"
+                )) != nil
                 for existingID in existingSpaceIDs where !persistedSpaceIDStrings.contains(existingID) {
                     let hasSavedTabs = (try Int.fetchOne(
                         db,
@@ -1086,8 +1157,20 @@ public actor BrowserDatabase: BrowserStorageManaging {
                         sql: "SELECT 1 FROM site_exceptions WHERE spaceId = ? LIMIT 1",
                         arguments: [existingID]
                     )) != nil
+                    let hasSiteMediaPermissions: Bool
+                    if sitePermissionsTableExists {
+                        hasSiteMediaPermissions = (try Int.fetchOne(
+                            db,
+                            sql: "SELECT 1 FROM site_media_permissions WHERE spaceId = ? LIMIT 1",
+                            arguments: [existingID]
+                        )) != nil
+                    } else {
+                        hasSiteMediaPermissions = false
+                    }
 
-                    if !hasSavedTabs && !hasBookmarks && !hasHistory && !hasDownloads && !hasSiteExceptions {
+                    if !hasSavedTabs && !hasBookmarks && !hasHistory && !hasDownloads
+                        && !hasSiteExceptions && !hasSiteMediaPermissions
+                    {
                         try db.execute(
                             sql: "DELETE FROM spaces WHERE id = ?",
                             arguments: [existingID]
@@ -1662,6 +1745,13 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     arguments: [spaceID.uuidString]
                 )
             }
+
+            if scope.clearSitePermissions {
+                try db.execute(
+                    sql: "DELETE FROM site_media_permissions WHERE spaceId = ?",
+                    arguments: [spaceID.uuidString]
+                )
+            }
         }
     }
 
@@ -1690,6 +1780,10 @@ public actor BrowserDatabase: BrowserStorageManaging {
 
             if scope.clearSiteExceptions {
                 try db.execute(sql: "DELETE FROM site_exceptions")
+            }
+
+            if scope.clearSitePermissions {
+                try db.execute(sql: "DELETE FROM site_media_permissions")
             }
         }
     }
@@ -1761,6 +1855,116 @@ public actor BrowserDatabase: BrowserStorageManaging {
                     spaceID: decodedSpaceID,
                     host: normalizedHost,
                     isProtectionDisabled: disabledInt != 0,
+                    updatedAt: Date(timeIntervalSince1970: updatedTimestamp)
+                )
+            }
+        }
+    }
+
+    // MARK: - Site Media Permissions (Phase 6.1 / A94)
+
+    public func upsertSiteMediaPermission(_ permission: SiteMediaPermissionRecord) async throws {
+        guard permission.decision != .allowOnce else {
+            throw StorageRuntimeError.rejectedByPrivacyPolicy(
+                "Session-only 'allowOnce' media permissions must never be persisted to SQLite."
+            )
+        }
+
+        let trimmedOrigin = permission.origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard SiteMediaPermissionRecord.isSecureCaptureOrigin(trimmedOrigin),
+              let parsedURL = URL(string: trimmedOrigin),
+              let canonicalOrigin = PrivacyBoundary.sanitizedDownloadOrigin(from: parsedURL)
+        else {
+            throw StorageRuntimeError.rejectedByPrivacyPolicy(
+                "Site media permissions require a secure origin (HTTPS or local loopback)."
+            )
+        }
+
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO site_media_permissions(spaceId, origin, resource, decision, updatedAt)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(spaceId, origin, resource) DO UPDATE SET
+                    decision = excluded.decision,
+                    updatedAt = excluded.updatedAt
+                """,
+                arguments: [
+                    permission.spaceID.uuidString,
+                    canonicalOrigin,
+                    permission.resource.rawValue,
+                    permission.decision.rawValue,
+                    permission.updatedAt.timeIntervalSince1970,
+                ]
+            )
+        }
+    }
+
+    public func deleteSiteMediaPermission(
+        spaceID: UUID,
+        origin: String,
+        resource: MediaCaptureResource
+    ) async throws {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedOrigin.isEmpty else { return }
+        let normalizedOrigin = URL(string: trimmedOrigin)
+            .flatMap(PrivacyBoundary.sanitizedDownloadOrigin(from:))
+            ?? trimmedOrigin
+
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                DELETE FROM site_media_permissions
+                WHERE spaceId = ? AND origin = ? AND resource = ?
+                """,
+                arguments: [spaceID.uuidString, normalizedOrigin, resource.rawValue]
+            )
+        }
+    }
+
+    public func deleteAllSiteMediaPermissions(spaceID: UUID) async throws {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: "DELETE FROM site_media_permissions WHERE spaceId = ?",
+                arguments: [spaceID.uuidString]
+            )
+        }
+    }
+
+    public func listSiteMediaPermissions(spaceID: UUID) async throws -> [SiteMediaPermissionRecord] {
+        try await dbPool.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT spaceId, origin, resource, decision, updatedAt
+                FROM site_media_permissions
+                WHERE spaceId = ?
+                ORDER BY origin ASC, resource ASC
+                """,
+                arguments: [spaceID.uuidString]
+            )
+            return rows.compactMap { row in
+                let spaceIDString: String? = row["spaceId"]
+                let origin: String? = row["origin"]
+                let resourceRaw: String? = row["resource"]
+                let decisionRaw: String? = row["decision"]
+                guard let spaceIDString,
+                      let decodedSpaceID = UUID(uuidString: spaceIDString),
+                      let origin,
+                      SiteMediaPermissionRecord.isSecureCaptureOrigin(origin),
+                      let resourceRaw,
+                      let resource = MediaCaptureResource(rawValue: resourceRaw),
+                      let decisionRaw,
+                      let decision = SitePermissionDecision(rawValue: decisionRaw)
+                else {
+                    return nil
+                }
+                let updatedTimestamp: Double = row["updatedAt"]
+                return SiteMediaPermissionRecord(
+                    spaceID: decodedSpaceID,
+                    origin: origin,
+                    resource: resource,
+                    decision: decision,
                     updatedAt: Date(timeIntervalSince1970: updatedTimestamp)
                 )
             }
@@ -1938,6 +2142,12 @@ public actor BrowserDatabase: BrowserStorageManaging {
         }
     }
 
+    internal func writerSynchronousMode() async throws -> Int {
+        try await dbPool.write { db in
+            try Int.fetchOne(db, sql: "PRAGMA synchronous") ?? -1
+        }
+    }
+
     public func ftsRowCounts() async throws -> (history: Int, bookmarks: Int) {
         try await dbPool.read { db in
             let historyCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM history_fts") ?? 0
@@ -1966,11 +2176,55 @@ public actor BrowserDatabase: BrowserStorageManaging {
         try await dbPool.write(updates)
     }
 
-    /// Idempotently closes all writer and reader SQLite connections in the GRDB pool (A67).
+    /// Executes `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection and records the 3-column
+    /// SQLite checkpoint result `(busy, log, checkpointed)` (A146).
+    @discardableResult
+    public func checkpointWALTruncate() throws -> WALCheckpointReport {
+        do {
+            let report: WALCheckpointReport = try dbPool.writeWithoutTransaction { db in
+                if let row = try Row.fetchOne(db, sql: "PRAGMA wal_checkpoint(TRUNCATE)") {
+                    let busy: Int = row[0]
+                    let logFrames: Int = row[1]
+                    let checkpointedFrames: Int = row[2]
+                    return WALCheckpointReport(
+                        busy: busy,
+                        logFrames: logFrames,
+                        checkpointedFrames: checkpointedFrames
+                    )
+                }
+                return WALCheckpointReport(busy: 0, logFrames: 0, checkpointedFrames: 0)
+            }
+            lastCheckpointReport = report
+            return report
+        } catch let dbError as DatabaseError
+            where dbError.resultCode == .SQLITE_BUSY || dbError.resultCode == .SQLITE_LOCKED
+        {
+            let busyReport = WALCheckpointReport(busy: 1, logFrames: -1, checkpointedFrames: -1)
+            lastCheckpointReport = busyReport
+            return busyReport
+        }
+    }
+
+    /// Idempotently checkpoints WAL (recording busy/frame counts) and closes all writer and reader
+    /// SQLite connections in the GRDB pool (A67 / A146).
+    ///
+    /// Busy/locked checkpoint contention is recorded in `lastCheckpointReport` and never prevents
+    /// closing the pool; genuine `dbPool.close()` errors are always propagated.
     public func close() throws {
         guard !isClosed else { return }
+        var checkpointError: (any Error)?
+        do {
+            _ = try checkpointWALTruncate()
+        } catch {
+            checkpointError = error
+        }
+
         try dbPool.close()
         isClosed = true
+
+        if let checkpointError {
+            throw checkpointError
+        }
     }
 
     public func closeStorage() async throws {

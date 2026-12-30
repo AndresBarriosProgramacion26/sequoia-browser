@@ -1,12 +1,69 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Bounded Local Artwork Cache (Hotspot #2)
+
+/// Bounded `NSCache` avoiding repeated JPEG decodes of local audio cover art on SwiftUI body updates.
+@MainActor
+public final class SequoiaLocalArtworkCache {
+    public static let shared = SequoiaLocalArtworkCache()
+    public static let defaultCountLimit: Int = 32
+
+    private let cache: NSCache<NSUUID, NSImage>
+
+    public init(countLimit: Int = SequoiaLocalArtworkCache.defaultCountLimit) {
+        let storage = NSCache<NSUUID, NSImage>()
+        storage.countLimit = countLimit
+        self.cache = storage
+    }
+
+    public var countLimit: Int { cache.countLimit }
+
+    public func cachedImage(for trackID: UUID) -> NSImage? {
+        cache.object(forKey: trackID as NSUUID)
+    }
+
+    public func image(for trackID: UUID, jpegData: Data?) -> NSImage? {
+        let key = trackID as NSUUID
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        guard let jpegData, !jpegData.isEmpty, let decoded = NSImage(data: jpegData) else {
+            return nil
+        }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+
+    public func removeImage(for trackID: UUID) {
+        cache.removeObject(forKey: trackID as NSUUID)
+    }
+
+    public func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
 // MARK: - Native Sequoia Music Artwork (Zero External / AI Cover Assets)
 
 public enum SequoiaMusicArtworkContent: Equatable {
     case ambient(AmbientPreset)
     case local(LocalAudioTrack)
     case webMedia(WebMediaSnapshot)
+
+    /// Compares artwork identity cheaply (never byte-comparing raw embedded JPEG `Data`).
+    public static func == (lhs: SequoiaMusicArtworkContent, rhs: SequoiaMusicArtworkContent) -> Bool {
+        switch (lhs, rhs) {
+        case (.ambient(let a), .ambient(let b)):
+            return a.id == b.id
+        case (.local(let a), .local(let b)):
+            return a.id == b.id && (a.artworkJPEGData != nil) == (b.artworkJPEGData != nil)
+        case (.webMedia(let a), .webMedia(let b)):
+            return a.tabID == b.tabID && a.isPrivate == b.isPrivate && a.hasVideo == b.hasVideo
+        default:
+            return false
+        }
+    }
 }
 
 /// Renders native Sequoia optical-glass gradient artwork for ambient synth presets and web media,
@@ -48,7 +105,9 @@ public struct SequoiaMusicArtworkView: View {
                 resolved = .ambient(controller.activeAmbientPreset)
             }
         case .webMedia:
-            if let web = controller.activeWebMedia {
+            if let web = controller.activeWebMedia,
+               web.identity == controller.activeBrowsingIdentity
+            {
                 resolved = .webMedia(web)
             } else {
                 resolved = .ambient(controller.activeAmbientPreset)
@@ -90,7 +149,7 @@ public struct SequoiaMusicArtworkView: View {
             )
 
         case .local(let track):
-            if let data = track.artworkJPEGData, let image = NSImage(data: data) {
+            if let image = SequoiaLocalArtworkCache.shared.image(for: track.id, jpegData: track.artworkJPEGData) {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
@@ -169,13 +228,15 @@ public struct SequoiaMusicArtworkView: View {
     }
 }
 
-// MARK: - Live Animated 3-Bar Equalizer
+// MARK: - Live Animated 3-Bar Equalizer (Hotspot #6)
 
 /// Subtle 3-bar accent equalizer displayed in the Now Playing header when actively playing & unmuted.
-/// Honors `accessibilityReduceMotion` by rendering calm static bars when Reduce Motion is enabled.
+/// Uses GPU-composited `scaleEffect(y:anchor:.bottom)` instead of layout-thrashing height animation,
+/// and pauses immediately under Reduce Motion, Low Power Mode, thermal pressure, or window occlusion.
 @MainActor
 public struct MusicEqualizerBarsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(AppPowerState.self) private var appPowerState: AppPowerState?
 
     public let accentColor: Color
     public let isAnimating: Bool
@@ -187,51 +248,83 @@ public struct MusicEqualizerBarsView: View {
         self.isAnimating = isAnimating
     }
 
+    public static func shouldAnimate(
+        isAnimating: Bool,
+        reduceMotion: Bool,
+        powerState: AppPowerState?
+    ) -> Bool {
+        guard isAnimating, !reduceMotion else { return false }
+        if let powerState, powerState.shouldReduceDecorativeWork {
+            return false
+        }
+        return true
+    }
+
+    private var effectiveShouldAnimate: Bool {
+        Self.shouldAnimate(
+            isAnimating: isAnimating,
+            reduceMotion: reduceMotion,
+            powerState: appPowerState
+        )
+    }
+
     public var body: some View {
         HStack(alignment: .bottom, spacing: 1.5) {
-            bar(height: barHeight(index: 0))
-            bar(height: barHeight(index: 1))
-            bar(height: barHeight(index: 2))
+            bar(scale: barScale(index: 0))
+            bar(scale: barScale(index: 1))
+            bar(scale: barScale(index: 2))
         }
         .frame(height: 10, alignment: .bottom)
         .onAppear {
-            if isAnimating && !reduceMotion {
-                withAnimation(.easeInOut(duration: 0.48).repeatForever(autoreverses: true)) {
-                    phaseToggle = true
-                }
-            }
+            syncAnimationState(active: effectiveShouldAnimate)
         }
-        .onChange(of: isAnimating) { _, active in
-            if active && !reduceMotion {
-                withAnimation(.easeInOut(duration: 0.48).repeatForever(autoreverses: true)) {
-                    phaseToggle.toggle()
-                }
-            } else {
-                phaseToggle = false
-            }
+        .onChange(of: effectiveShouldAnimate) { _, active in
+            syncAnimationState(active: active)
+        }
+        .onDisappear {
+            resetAnimationWithoutTransition()
         }
         .accessibilityHidden(true)
     }
 
-    private func bar(height: CGFloat) -> some View {
-        Capsule(style: .continuous)
-            .fill(accentColor)
-            .frame(width: 2, height: height)
+    private func syncAnimationState(active: Bool) {
+        if active {
+            withAnimation(.easeInOut(duration: 0.48).repeatForever(autoreverses: true)) {
+                phaseToggle = true
+            }
+        } else {
+            resetAnimationWithoutTransition()
+        }
     }
 
-    private func barHeight(index: Int) -> CGFloat {
-        guard isAnimating else { return 3 }
-        if reduceMotion {
+    private func resetAnimationWithoutTransition() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            phaseToggle = false
+        }
+    }
+
+    private func bar(scale: CGFloat) -> some View {
+        Capsule(style: .continuous)
+            .fill(accentColor)
+            .frame(width: 2, height: 10)
+            .scaleEffect(x: 1.0, y: scale, anchor: .bottom)
+    }
+
+    private func barScale(index: Int) -> CGFloat {
+        guard isAnimating else { return 0.3 }
+        if !effectiveShouldAnimate {
             switch index {
-            case 0: return 6
-            case 1: return 10
-            default: return 7
+            case 0: return 0.6
+            case 1: return 1.0
+            default: return 0.7
             }
         }
         switch index {
-        case 0: return phaseToggle ? 9.5 : 4.0
-        case 1: return phaseToggle ? 4.5 : 10.0
-        default: return phaseToggle ? 8.0 : 3.5
+        case 0: return phaseToggle ? 0.95 : 0.40
+        case 1: return phaseToggle ? 0.45 : 1.00
+        default: return phaseToggle ? 0.80 : 0.35
         }
     }
 }
@@ -341,7 +434,11 @@ public struct SidebarMiniPlayerView: View {
                 .accessibilityIdentifier("sequoia.music.miniPlayer")
 
                 Button {
-                    controller.togglePlayPause()
+                    if controller.activeSource == .webMedia {
+                        Task { await controller.togglePlayPauseAsync() }
+                    } else {
+                        controller.togglePlayPause()
+                    }
                 } label: {
                     ZStack {
                         Circle()
@@ -365,8 +462,12 @@ public struct SidebarMiniPlayerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
 
-            // Ultra-slim 2pt live progress hairline
-            progressHairline
+            // Ultra-slim 2pt live progress hairline isolated in a leaf view (Hotspot #2)
+            SidebarMiniPlayerProgressHairline(
+                controller: controller,
+                accentColor: accentColor,
+                isDark: isDark
+            )
         }
         .background(cardShape.fill(cardFill))
         .clipShape(cardShape)
@@ -376,11 +477,25 @@ public struct SidebarMiniPlayerView: View {
         .onHover { hovering in
             isCardHovered = hovering
         }
+        .onAppear {
+            controller.registerProgressUIConsumer()
+        }
+        .onDisappear {
+            controller.unregisterProgressUIConsumer()
+        }
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isCardHovered)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isPlayButtonHovered)
     }
+}
 
-    private var progressHairline: some View {
+/// Isolated leaf subview so 1 Hz playback progress updates only invalidate the 2pt hairline.
+@MainActor
+private struct SidebarMiniPlayerProgressHairline: View {
+    let controller: MusicController
+    let accentColor: Color
+    let isDark: Bool
+
+    var body: some View {
         GeometryReader { proxy in
             let trackColor = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05)
             let fillFraction: CGFloat = {

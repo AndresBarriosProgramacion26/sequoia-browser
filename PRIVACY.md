@@ -8,8 +8,9 @@ This is an implementation contract. Verify the behavior before describing it as 
 | Session, history, search indexes, recent tabs | Scoped to active Space, normal tabs only | No writes or normal-profile suggestions |
 | Pins and bookmarks | Per-Space bookmarks and explicitly shared pin shortcuts | No persistent pin, bookmark or favorite changes |
 | Downloads | Only user-selected files and minimal scoped metadata | Warn that saved files remain, no stored download record or recent-file entry by the app |
-| Media, titles, artwork, favicons | Keep scoped and clear on removal | No persistent caches, external artwork requests or app-published Now Playing metadata |
-| Site exceptions and permissions | Persist only deliberate choices by origin and Space | Session memory only, start with no inherited approvals |
+| Media, titles, artwork, favicons | Keep scoped and clear on removal | No persistent caches, external artwork requests, cross-identity mini-player exposure or app-published Now Playing metadata |
+| Site exceptions and permissions | Persist only deliberate choices (Allow/Deny) by secure origin and Space (`site_media_permissions`); never persist Allow Once | Session memory only, start with no inherited approvals, never persisted to disk, cleared when the private session ends |
+| Tab hibernation (optional) | Off by default (`Off` / `15m` / `30m` / `1h` / `2h`); protects active, pinned, playing, floating, fullscreen, capturing, dirty-form and prompt-bearing tabs | Never hibernates private tabs (explicit `.privateSession` exclusion) |
 
 ## Reused components
 

@@ -12,6 +12,7 @@ final class Phase5MusicChromeIntegrationUITests: XCTestCase {
         let engines = createdEngines
         createdEngines.removeAll()
         for engine in engines {
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
         try await super.tearDown()
@@ -24,7 +25,11 @@ final class Phase5MusicChromeIntegrationUITests: XCTestCase {
             XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(space.id))
         }
         let tabStore = TabStore(spaces: disposableSpaces, activeSpaceID: disposableSpaces[0].id)
-        let engine = BrowserEngine(runtime: runtime, tabStore: tabStore)
+        let engine = BrowserEngine(
+            runtime: runtime,
+            tabStore: tabStore,
+            registry: EphemeralUITestWebViewRegistry()
+        )
         createdEngines.append(engine)
         let music = MusicController(runtime: runtime, enableSystemNowPlaying: false)
         return (runtime, engine, music)

@@ -6,6 +6,14 @@ import SwiftUI
 @MainActor
 public struct StartPageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(AppPowerState.self) private var appPowerState: AppPowerState?
+
+    public static func shouldPauseClockTimeline(
+        fixedClockDate: Date?,
+        isEffectivelyHidden: Bool
+    ) -> Bool {
+        fixedClockDate != nil || isEffectivelyHidden
+    }
 
     public let engine: BrowserEngine
     public let isDark: Bool
@@ -138,8 +146,11 @@ public struct StartPageView: View {
             if settings.showStartClock {
                 if let fixedClockDate {
                     clockBlock(for: fixedClockDate)
+                } else if appPowerState?.isEffectivelyHidden == true {
+                    // A127 Hotspot #12: Pause TimelineView while window is occluded or miniaturized.
+                    clockBlock(for: Date())
                 } else {
-                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    TimelineView(.everyMinute) { timeline in
                         clockBlock(for: timeline.date)
                     }
                 }
@@ -289,25 +300,6 @@ public struct StartPageView: View {
             ForEach(slots) { slot in
                 favoriteTile(slot)
             }
-        }
-        .onAppear {
-            if !isOverlayPresented && engine.activeTab.isStartPage {
-                isSearchFocused = true
-            }
-        }
-        .onChange(of: engine.activeTabID) { _, _ in
-            // A16: Reset transient Start Page drafts and popovers across tab/identity switches.
-            inputValue = ""
-            editingSlot = nil
-            draftFavError = nil
-            if !isOverlayPresented && engine.activeTab.isStartPage {
-                isSearchFocused = true
-            }
-        }
-        .onChange(of: engine.activeSpaceID) { _, _ in
-            inputValue = ""
-            editingSlot = nil
-            draftFavError = nil
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Pinned favorites")

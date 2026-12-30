@@ -273,7 +273,15 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         # Control endpoints do not pollute page request counters.
         if raw_path.startswith("/__register-media/") and method == "POST":
             media_name = raw_path[len("/__register-media/") :]
-            if media_name not in ("sample-16x9.mp4", "sample-9x16.mp4"):
+            if media_name not in (
+                "sample-16x9.mp4",
+                "sample-9x16.mp4",
+                "moving-16x9.mp4",
+                "moving-9x16.mp4",
+                "dark-moving-16x9.mp4",
+                "video-only-16x9.mp4",
+                "av-moving-16x9.mp4",
+            ):
                 payload = json.dumps({"ok": False, "error": "unsupported media key"}).encode("utf-8")
                 self._send_bytes(
                     400,
@@ -759,9 +767,17 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # MARK: Phase 5.1 Automatic Floating Video Fixtures
+        # MARK: Phase 5.1 & 6.1 Automatic Floating Video Fixtures
 
-        if raw_path in ("/media/sample-16x9.mp4", "/media/sample-9x16.mp4"):
+        if raw_path in (
+            "/media/sample-16x9.mp4",
+            "/media/sample-9x16.mp4",
+            "/media/moving-16x9.mp4",
+            "/media/moving-9x16.mp4",
+            "/media/dark-moving-16x9.mp4",
+            "/media/video-only-16x9.mp4",
+            "/media/av-moving-16x9.mp4",
+        ):
             media_name = raw_path[len("/media/") :]
             media_data = state.registered_media(media_name)
             if media_data is None:
@@ -851,6 +867,163 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                     path_count=path_count,
                     load_id=load_id,
                 ),
+                head_only=head_only,
+            )
+            return
+
+        # MARK: Phase 6.1 YouTube-Realistic Video & Hardening Fixtures
+
+        if raw_path == "/phase61/youtube-realistic":
+            is_portrait = query_params.get("portrait", ["0"])[0] == "1"
+            autoplay_unmuted = query_params.get("autoplayUnmuted", ["0"])[0] == "1"
+            raw_video = query_params.get("video", [None])[0]
+            video_src = (
+                validate_safe_redirect(raw_video)
+                if raw_video
+                else ("/media/moving-9x16.mp4" if is_portrait else "/media/moving-16x9.mp4")
+            ) or "/media/moving-16x9.mp4"
+            custom_title = query_params.get("title", ["Sequoia Realistic YouTube Video"])[0] or "Sequoia Realistic YouTube Video"
+            self._send_html(
+                self._render_phase61_youtube_realistic(
+                    label=label,
+                    title=custom_title,
+                    video_src=video_src,
+                    is_portrait=is_portrait,
+                    autoplay_unmuted=autoplay_unmuted,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase61/dirty-form":
+            self._send_html(
+                self._render_phase61_dirty_form(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase61/media-capture":
+            self._send_html(
+                self._render_phase61_media_capture(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        # MARK: Phase 6.2 Hardening & Soak Fixtures
+
+        if raw_path == "/phase62/dialogs":
+            self._send_html(
+                self._render_phase62_dialogs(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/dark-moving-video":
+            raw_video = query_params.get("video", [None])[0]
+            video_src = (
+                validate_safe_redirect(raw_video) if raw_video else "/media/dark-moving-16x9.mp4"
+            ) or "/media/dark-moving-16x9.mp4"
+            custom_title = query_params.get("title", ["Sequoia Dark Moving Scene"])[0] or "Sequoia Dark Moving Scene"
+            self._send_html(
+                self._render_phase62_dark_moving_video(
+                    label=label,
+                    title=custom_title,
+                    video_src=video_src,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/upload-and-forms":
+            self._send_html(
+                self._render_phase62_upload_and_forms(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/upload-slow":
+            delay_ms_raw = query_params.get("delayMs", ["1200"])[0]
+            try:
+                delay_ms = max(0, min(5000, int(delay_ms_raw)))
+            except ValueError:
+                delay_ms = 1200
+            if delay_ms > 0 and not head_only:
+                time.sleep(delay_ms / 1000.0)
+            payload = json.dumps({"uploaded": True, "bytes": len(body_bytes)}).encode("utf-8")
+            self._send_bytes(
+                200,
+                payload,
+                content_type="application/json; charset=utf-8",
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/auth-session":
+            token = query_params.get("token", ["seq_auth_62_default"])[0] or "seq_auth_62_default"
+            safe_token = "".join(ch for ch in token if ch.isalnum() or ch in ("_", "-", ".")) or "seq_auth_62_default"
+            cookie_header = (
+                "Set-Cookie",
+                f"sequoia_p62_auth={safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400",
+            )
+            self._send_html(
+                self._render_phase62_auth_session(
+                    label=label,
+                    token=safe_token,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
+                extra_headers=[cookie_header],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/auth-check":
+            cookies = self._parse_cookies()
+            cookie_val = cookies.get("sequoia_p62_auth", "")
+            self._send_html(
+                self._render_phase62_auth_check(
+                    label=label,
+                    cookie_token=cookie_val,
+                    path_count=path_count,
+                    load_id=load_id,
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/auth-popup":
+            self._send_html(
+                self._render_phase62_auth_popup(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/auth-logout":
+            clear_cookie = (
+                "Set-Cookie",
+                "sequoia_p62_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            )
+            self._send_html(
+                self._render_phase62_auth_logout(label=label, path_count=path_count, load_id=load_id),
+                extra_headers=[clear_cookie],
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/multi-form-dirty":
+            self._send_html(
+                self._render_phase62_multi_form_dirty(label=label, path_count=path_count, load_id=load_id),
+                head_only=head_only,
+            )
+            return
+
+        if raw_path == "/phase62/uncertain-activity":
+            self._send_html(
+                self._render_phase62_uncertain_activity(label=label, path_count=path_count, load_id=load_id),
                 head_only=head_only,
             )
             return
@@ -1964,6 +2137,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
       v.currentTime = 0;
       v.volume = muted ? 0.25 : 0.01;
       v.muted = muted;
+      v.dataset.sequoiaTestPlay = '1';
       return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
     }};
     window.pausePrimaryVideo = function () {{
@@ -2041,6 +2215,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
       v.currentTime = 0;
       v.volume = muted ? 0.25 : 0.01;
       v.muted = muted;
+      v.dataset.sequoiaTestPlay = '1';
       return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
     }};
     window.pausePrimaryVideo = function () {{
@@ -2111,6 +2286,913 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
         hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style'))
       }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase61_youtube_realistic(
+        self,
+        label: str,
+        title: str,
+        video_src: str,
+        is_portrait: bool,
+        autoplay_unmuted: bool,
+        path_count: int,
+        load_id: str,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_title = html.escape(title)
+        esc_src = html.escape(video_src)
+        esc_load = html.escape(load_id)
+        player_w = 460 if is_portrait else 720
+        player_h = 700 if is_portrait else 405
+        video_w = 360 if is_portrait else 640
+        video_h = 640 if is_portrait else 360
+        load_token = f"p61-yt-{load_id}"
+        video_attrs = (
+            "controls playsinline loop autoplay"
+            if autoplay_unmuted
+            else 'controls playsinline loop data-sequoia-test-play="1"'
+        )
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{esc_title}</title>
+  <style>
+    body {{ font-family: -apple-system, sans-serif; margin: 16px; background: #0f172a; color: #f8fafc; }}
+    #page-click-counter {{ margin-top: 12px; padding: 8px 14px; font-size: 13px; cursor: pointer; }}
+  </style>
+</head>
+<body data-server-label="{esc_label}">
+  <h1 id="video-title-heading">{esc_title}</h1>
+  <p>Server: <span id="server-label">{esc_label}</span> · Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="movie_player" class="html5-video-player" style="position:relative;width:{player_w}px;height:{player_h}px;overflow:hidden;background:#020617;">
+    <div class="html5-video-container" style="position:relative;">
+      <video id="primary-video" class="video-stream html5-main-video" style="position:absolute;left:140px;top:80px;width:{video_w}px;height:{video_h}px;" {video_attrs} preload="auto" src="{esc_src}"></video>
+    </div>
+  </div>
+  <button id="page-click-counter" type="button">Interactive Page Button (<span id="click-count-label">0</span>)</button>
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.__pageClickCount = 0;
+    window.__videoEventLog = [];
+    (function () {{
+      const v = document.getElementById('primary-video');
+      const startMs = performance.now();
+      function recordEvent(type, extra) {{
+        const entry = Object.assign({{
+          t: Math.round(performance.now() - startMs),
+          type: type,
+          vis: document.visibilityState,
+          paused: v ? v.paused : true,
+          ct: v ? Math.round(v.currentTime * 1000) / 1000 : -1,
+          readyState: v ? v.readyState : -1
+        }}, extra || {{}});
+        window.__videoEventLog.push(entry);
+        if (window.__videoEventLog.length > 20) {{
+          window.__videoEventLog.shift();
+        }}
+      }}
+      if (v) {{
+        const origPause = v.pause.bind(v);
+        v.pause = function () {{
+          recordEvent('jsPauseCall', {{ jsPauseCall: true }});
+          return origPause();
+        }};
+        ['pause', 'play', 'playing', 'waiting', 'stalled', 'ended'].forEach(function (evName) {{
+          v.addEventListener(evName, function () {{ recordEvent(evName); }});
+        }});
+      }}
+      document.addEventListener('visibilitychange', function () {{ recordEvent('visibilitychange'); }});
+    }})();
+    document.getElementById('page-click-counter').addEventListener('click', function () {{
+      window.__pageClickCount += 1;
+      document.getElementById('click-count-label').textContent = String(window.__pageClickCount);
+    }});
+    window.setBlackOccluder = function (enabled) {{
+      const existing = document.getElementById('sequoia-test-black-occluder');
+      if (enabled) {{
+        if (!existing) {{
+          const el = document.createElement('div');
+          el.id = 'sequoia-test-black-occluder';
+          el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;background:#000000;z-index:2147483647;pointer-events:none;';
+          document.body.appendChild(el);
+        }}
+      }} else if (existing && existing.parentNode) {{
+        existing.parentNode.removeChild(existing);
+      }}
+      return Boolean(document.getElementById('sequoia-test-black-occluder'));
+    }};
+    window.startPrimaryVideo = function (options) {{
+      const v = document.getElementById('primary-video');
+      if (!v) return Promise.resolve(false);
+      const muted = Boolean(options && options.muted === true);
+      v.currentTime = 0;
+      v.volume = muted ? 0.25 : 0.01;
+      v.muted = muted;
+      return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+    window.pausePrimaryVideo = function () {{
+      const v = document.getElementById('primary-video');
+      if (v) v.pause();
+      return true;
+    }};
+    window.getVideoDiagnostics = function () {{
+      const v = document.getElementById('primary-video');
+      const r = v ? v.getBoundingClientRect() : {{ x: 0, y: 0, width: 0, height: 0 }};
+      let totalFrames = 0;
+      if (v && typeof v.getVideoPlaybackQuality === 'function') {{
+        const q = v.getVideoPlaybackQuality();
+        if (q && typeof q.totalVideoFrames === 'number') totalFrames = q.totalVideoFrames;
+      }}
+      return {{
+        paused: v ? v.paused : true,
+        muted: v ? v.muted : true,
+        currentTime: v ? v.currentTime : 0,
+        duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+        videoWidth: v ? v.videoWidth : 0,
+        videoHeight: v ? v.videoHeight : 0,
+        rect: {{ x: r.x, y: r.y, width: r.width, height: r.height }},
+        totalVideoFrames: totalFrames,
+        hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style')),
+        floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+        hasActiveClass: Boolean(document.documentElement && document.documentElement.classList.contains('sequoia-floating-active')),
+        clickCount: window.__pageClickCount
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase61_dirty_form(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dirty Form Protection Fixture</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Unsaved Form Fixture</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <form id="draft-form" onsubmit="event.preventDefault(); window.__formSubmitted = true;">
+    <label for="draft-input">Title Draft</label>
+    <input id="draft-input" name="draft" type="text" value="" autocomplete="off" />
+    <label for="draft-notes">Notes</label>
+    <textarea id="draft-notes" name="notes" rows="4" cols="40"></textarea>
+    <button id="submit-draft" type="submit">Save Draft</button>
+  </form>
+  <script>
+    window.__formSubmitted = false;
+    window.typeDraft = function (inputText, notesText) {{
+      const input = document.getElementById('draft-input');
+      const notes = document.getElementById('draft-notes');
+      if (input && typeof inputText === 'string') {{
+        input.focus();
+        input.value = inputText;
+        input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      }}
+      if (notes && typeof notesText === 'string') {{
+        notes.value = notesText;
+        notes.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        notes.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      }}
+      return true;
+    }};
+    window.getDraftValues = function () {{
+      return {{
+        input: document.getElementById('draft-input')?.value || '',
+        notes: document.getElementById('draft-notes')?.value || ''
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase61_media_capture(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Media Capture Permission Fixture</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Media Capture Permission Fixture</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <p id="capture-status">idle</p>
+  <script>
+    window.requestTestCapture = function (constraints) {{
+      const statusEl = document.getElementById('capture-status');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+        if (statusEl) statusEl.textContent = 'unavailable';
+        return Promise.resolve('unavailable');
+      }}
+      return navigator.mediaDevices.getUserMedia(constraints || {{ audio: true }})
+        .then(function (stream) {{
+          stream.getTracks().forEach(function (t) {{ t.stop(); }});
+          if (statusEl) statusEl.textContent = 'granted';
+          return 'granted';
+        }})
+        .catch(function (err) {{
+          const msg = (err && err.name) ? err.name : 'denied';
+          if (statusEl) statusEl.textContent = msg;
+          return msg;
+        }});
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_dialogs(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 JavaScript Dialogs ({esc_label})</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>JavaScript Dialogs Fixture ({esc_label})</h1>
+  <p>Origin: <span id="origin-label">{esc_label}</span> · Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="dialog-result">idle</div>
+  <script>
+    window.__dialogResult = 'idle';
+    window.__dialogDone = false;
+    window.setDialogResult = function (val) {{
+      window.__dialogResult = val;
+      window.__dialogDone = true;
+      const el = document.getElementById('dialog-result');
+      if (el) el.textContent = val;
+      return val;
+    }};
+    window.triggerAlert = function (msg) {{
+      window.__dialogDone = false;
+      window.alert(String(msg || 'Sequoia alert'));
+      return window.setDialogResult('alert:' + String(msg || 'Sequoia alert'));
+    }};
+    window.triggerConfirm = function (msg) {{
+      window.__dialogDone = false;
+      const ok = window.confirm(String(msg || 'Sequoia confirm'));
+      return window.setDialogResult(ok ? 'confirm:ok' : 'confirm:cancel');
+    }};
+    window.triggerPrompt = function (msg, defaultVal) {{
+      window.__dialogDone = false;
+      const val = window.prompt(String(msg || 'Sequoia prompt'), defaultVal === undefined ? '' : String(defaultVal));
+      return window.setDialogResult(val === null ? 'prompt:cancel' : ('prompt:' + val));
+    }};
+    window.scheduleDialog = function (kind, msg, defaultVal) {{
+      window.__dialogDone = false;
+      window.__dialogResult = 'pending';
+      const el = document.getElementById('dialog-result');
+      if (el) el.textContent = 'pending';
+      setTimeout(function () {{
+        if (kind === 'alert') window.triggerAlert(msg);
+        else if (kind === 'confirm') window.triggerConfirm(msg);
+        else if (kind === 'prompt') window.triggerPrompt(msg, defaultVal);
+      }}, 10);
+      return true;
+    }};
+    window.triggerPopupStorm = function (count) {{
+      let opened = 0;
+      const n = Number(count) || 3;
+      for (let i = 0; i < n; i++) {{
+        const w = window.open('/popup-target?storm=' + i, 'p62_storm_' + i, 'width=360,height=280');
+        if (w) opened += 1;
+      }}
+      return opened;
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_dark_moving_video(
+        self,
+        label: str,
+        title: str,
+        video_src: str,
+        path_count: int,
+        load_id: str,
+    ) -> str:
+        esc_label = html.escape(label)
+        esc_title = html.escape(title)
+        esc_src = html.escape(video_src)
+        esc_load = html.escape(load_id)
+        load_token = f"p62-dark-{load_id}"
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{esc_title}</title>
+  <style>
+    body {{ font-family: -apple-system, sans-serif; margin: 16px; background: #05070d; color: #cbd5e1; }}
+  </style>
+</head>
+<body data-server-label="{esc_label}">
+  <h1 id="video-title-heading">{esc_title}</h1>
+  <p>Server: <span id="server-label">{esc_label}</span> · Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="movie_player" class="html5-video-player" style="position:relative;width:680px;height:384px;overflow:hidden;background:#02040a;">
+    <div class="html5-video-container" style="position:relative;">
+      <video id="primary-video" class="video-stream html5-main-video" style="position:relative;width:640px;height:360px;" controls playsinline loop data-sequoia-test-play="1" preload="auto" src="{esc_src}"></video>
+    </div>
+  </div>
+  <script>
+    window.__loadToken = {json_for_script(load_token)};
+    window.setBlackOccluder = function (enabled) {{
+      const existing = document.getElementById('sequoia-test-black-occluder');
+      if (enabled) {{
+        if (!existing) {{
+          const el = document.createElement('div');
+          el.id = 'sequoia-test-black-occluder';
+          el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;background:#000000;z-index:2147483647;pointer-events:none;';
+          document.body.appendChild(el);
+        }}
+      }} else if (existing && existing.parentNode) {{
+        existing.parentNode.removeChild(existing);
+      }}
+      return Boolean(document.getElementById('sequoia-test-black-occluder'));
+    }};
+    window.startPrimaryVideo = function (options) {{
+      const v = document.getElementById('primary-video');
+      if (!v) return Promise.resolve(false);
+      const muted = Boolean(options && options.muted === true);
+      v.currentTime = 0;
+      v.volume = muted ? 0.25 : 0.01;
+      v.muted = muted;
+      return v.play().then(function () {{ return true; }}).catch(function () {{ return false; }});
+    }};
+    window.pausePrimaryVideo = function () {{
+      const v = document.getElementById('primary-video');
+      if (v) v.pause();
+      return true;
+    }};
+    window.getVideoDiagnostics = function () {{
+      const v = document.getElementById('primary-video');
+      const r = v ? v.getBoundingClientRect() : {{ x: 0, y: 0, width: 0, height: 0 }};
+      let totalFrames = 0;
+      if (v && typeof v.getVideoPlaybackQuality === 'function') {{
+        const q = v.getVideoPlaybackQuality();
+        if (q && typeof q.totalVideoFrames === 'number') totalFrames = q.totalVideoFrames;
+      }}
+      return {{
+        paused: v ? v.paused : true,
+        muted: v ? v.muted : true,
+        currentTime: v ? v.currentTime : 0,
+        duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+        videoWidth: v ? v.videoWidth : 0,
+        videoHeight: v ? v.videoHeight : 0,
+        rect: {{ x: r.x, y: r.y, width: r.width, height: r.height }},
+        totalVideoFrames: totalFrames,
+        hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style')),
+        floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+        hasActiveClass: Boolean(document.documentElement && document.documentElement.classList.contains('sequoia-floating-active'))
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_upload_and_forms(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Upload &amp; Forms Fixture</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Upload &amp; Rich Forms Fixture</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <form id="upload-form" method="POST" action="/phase62/upload-slow" enctype="multipart/form-data">
+    <div>
+      <label for="text-input">Text</label>
+      <input id="text-input" name="text" type="text" value="" autocomplete="off" />
+    </div>
+    <div>
+      <label for="notes-area">Textarea</label>
+      <textarea id="notes-area" name="notes" rows="3" cols="40"></textarea>
+    </div>
+    <div>
+      <label for="priority-select">Priority</label>
+      <select id="priority-select" name="priority">
+        <option value="low" selected>Low</option>
+        <option value="medium">Medium</option>
+        <option value="high">High</option>
+      </select>
+    </div>
+    <div>
+      <label for="rich-editor">ContentEditable</label>
+      <div id="rich-editor" contenteditable="true" style="min-height:40px;border:1px solid #666;padding:6px;"></div>
+    </div>
+    <div>
+      <label for="file-input">Attachment</label>
+      <input id="file-input" name="attachment" type="file" />
+    </div>
+    <button id="upload-submit" type="submit">Upload</button>
+  </form>
+  <div id="upload-status">idle</div>
+  <script>
+    window.__uploadInFlight = false;
+    window.__uploadFinished = false;
+    window.editControl = function (kind, value) {{
+      if (kind === 'text') {{
+        const el = document.getElementById('text-input');
+        if (!el) return false;
+        el.focus();
+        el.value = String(value);
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return true;
+      }}
+      if (kind === 'textarea') {{
+        const el = document.getElementById('notes-area');
+        if (!el) return false;
+        el.focus();
+        el.value = String(value);
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return true;
+      }}
+      if (kind === 'select') {{
+        const el = document.getElementById('priority-select');
+        if (!el) return false;
+        el.focus();
+        el.value = String(value);
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return true;
+      }}
+      if (kind === 'contenteditable') {{
+        const el = document.getElementById('rich-editor');
+        if (!el) return false;
+        el.focus();
+        el.textContent = String(value);
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        return true;
+      }}
+      return false;
+    }};
+    window.selectSyntheticFile = function (filename, content) {{
+      const input = document.getElementById('file-input');
+      if (!input || typeof DataTransfer === 'undefined') return false;
+      const dt = new DataTransfer();
+      const file = new File([String(content || 'synthetic payload')], String(filename || 'report.txt'), {{ type: 'text/plain' }});
+      dt.items.add(file);
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      return input.files.length > 0;
+    }};
+    window.startSlowUploadFetch = function (delayMs) {{
+      const fd = new FormData(document.getElementById('upload-form'));
+      window.__uploadInFlight = true;
+      window.__uploadFinished = false;
+      const statusEl = document.getElementById('upload-status');
+      if (statusEl) statusEl.textContent = 'uploading';
+      fetch('/phase62/upload-slow?delayMs=' + String(delayMs || 1200), {{
+        method: 'POST',
+        body: fd
+      }}).then(function () {{
+        window.__uploadInFlight = false;
+        window.__uploadFinished = true;
+        if (statusEl) statusEl.textContent = 'done';
+      }}).catch(function () {{
+        window.__uploadInFlight = false;
+        if (statusEl) statusEl.textContent = 'error';
+      }});
+      return true;
+    }};
+    window.getControlValues = function () {{
+      const fileInput = document.getElementById('file-input');
+      return {{
+        text: document.getElementById('text-input')?.value || '',
+        textarea: document.getElementById('notes-area')?.value || '',
+        select: document.getElementById('priority-select')?.value || '',
+        contenteditable: document.getElementById('rich-editor')?.textContent || '',
+        fileCount: fileInput && fileInput.files ? fileInput.files.length : 0
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_auth_session(self, label: str, token: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_token = html.escape(token)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Auth Session Seeded</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Auth Session Seeded</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="auth-status">seeding</div>
+  <script>
+    window.__p62AuthReady = false;
+    window.__p62AuthToken = {json_for_script(token)};
+    (function () {{
+      const tok = {json_for_script(token)};
+      try {{ localStorage.setItem('sequoia_p62_ls', tok); }} catch (e) {{}}
+      const req = indexedDB.open('sequoia_p62_idb', 1);
+      req.onupgradeneeded = function () {{
+        const db = req.result;
+        if (!db.objectStoreNames.contains('sessions')) {{
+          db.createObjectStore('sessions');
+        }}
+      }};
+      req.onsuccess = function () {{
+        const db = req.result;
+        const tx = db.transaction('sessions', 'readwrite');
+        tx.objectStore('sessions').put({{ token: tok }}, 'current');
+        tx.oncomplete = function () {{
+          db.close();
+          window.__p62AuthReady = true;
+          const el = document.getElementById('auth-status');
+          if (el) el.textContent = 'seeded:' + tok;
+        }};
+        tx.onerror = function () {{
+          db.close();
+          window.__p62AuthReady = true;
+        }};
+      }};
+      req.onerror = function () {{
+        window.__p62AuthReady = true;
+      }};
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_auth_check(self, label: str, cookie_token: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_cookie = html.escape(cookie_token)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Auth Check</title>
+</head>
+<body data-server-label="{esc_label}" data-cookie-token="{esc_cookie}">
+  <h1>Auth Session Check</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="cookie-token">{esc_cookie}</div>
+  <script>
+    window.__p62ServerCookie = {json_for_script(cookie_token)};
+    window.readAuthCheck = function () {{
+      let lsVal = '';
+      try {{ lsVal = localStorage.getItem('sequoia_p62_ls') || ''; }} catch (e) {{}}
+      return new Promise(function (resolve) {{
+        const req = indexedDB.open('sequoia_p62_idb', 1);
+        req.onupgradeneeded = function () {{
+          const db = req.result;
+          if (!db.objectStoreNames.contains('sessions')) {{
+            db.createObjectStore('sessions');
+          }}
+        }};
+        req.onsuccess = function () {{
+          const db = req.result;
+          if (!db.objectStoreNames.contains('sessions')) {{
+            db.close();
+            resolve({{ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' }});
+            return;
+          }}
+          const tx = db.transaction('sessions', 'readonly');
+          const getReq = tx.objectStore('sessions').get('current');
+          getReq.onsuccess = function () {{
+            const val = getReq.result && getReq.result.token ? String(getReq.result.token) : '';
+            db.close();
+            resolve({{ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: val }});
+          }};
+          getReq.onerror = function () {{
+            db.close();
+            resolve({{ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' }});
+          }};
+        }};
+        req.onerror = function () {{
+          resolve({{ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' }});
+        }};
+      }});
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_auth_popup(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Auth Popup Opener</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Auth Popup Opener</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <button id="open-auth-popup" type="button" onclick="window.openAuthPopup('seq_popup_auth_62')">Sign In via Popup</button>
+  <script>
+    window.openAuthPopup = function (token) {{
+      const tok = encodeURIComponent(String(token || 'seq_popup_auth_62'));
+      const w = window.open('/phase62/auth-session?token=' + tok, 'p62_auth_popup', 'width=420,height=480');
+      return Boolean(w);
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_auth_logout(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Auth Logout</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Auth Logged Out</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <div id="logout-status">clearing</div>
+  <script>
+    window.__p62LogoutDone = false;
+    (function () {{
+      try {{ localStorage.removeItem('sequoia_p62_ls'); }} catch (e) {{}}
+      const req = indexedDB.open('sequoia_p62_idb', 1);
+      req.onupgradeneeded = function () {{
+        const db = req.result;
+        if (!db.objectStoreNames.contains('sessions')) {{
+          db.createObjectStore('sessions');
+        }}
+      }};
+      req.onsuccess = function () {{
+        const db = req.result;
+        const tx = db.transaction('sessions', 'readwrite');
+        tx.objectStore('sessions').delete('current');
+        tx.oncomplete = function () {{
+          db.close();
+          window.__p62LogoutDone = true;
+          const el = document.getElementById('logout-status');
+          if (el) el.textContent = 'logged-out';
+        }};
+        tx.onerror = function () {{
+          db.close();
+          window.__p62LogoutDone = true;
+        }};
+      }};
+      req.onerror = function () {{
+        window.__p62LogoutDone = true;
+      }};
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_multi_form_dirty(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Multi-Form Dirty Isolation (A142)</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Multi-Form Dirty State Fixture (A142)</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+  <iframe name="form-b-sink" style="display:none"></iframe>
+
+  <form id="form-a" method="GET" action="/page-a" target="form-b-sink">
+    <label for="form-a-textarea">Form A Draft</label>
+    <textarea id="form-a-textarea" name="form_a_draft" rows="4" cols="40"></textarea>
+    <button id="form-a-submit" type="submit">Submit Form A</button>
+    <button id="form-a-reset" type="reset">Reset Form A</button>
+  </form>
+
+  <form id="form-b" method="GET" action="/page-a" target="form-b-sink">
+    <label for="form-b-input">Form B Independent Note</label>
+    <input id="form-b-input" name="form_b_note" type="text" value="" autocomplete="off" />
+    <button id="form-b-submit" type="submit">Submit Form B</button>
+    <button id="form-b-reset" type="reset">Reset Form B</button>
+  </form>
+
+  <div id="standalone-editor" contenteditable="true" style="border:1px solid #888;min-height:40px;padding:6px;"></div>
+
+  <script>
+    window.__preventFormBSubmit = false;
+    window.__formBSubmitCount = 0;
+    window.__formBPreventedCount = 0;
+    window.__hashchangeCount = 0;
+    window.__popstateCount = 0;
+
+    document.getElementById('form-b').addEventListener('submit', function (event) {{
+      window.__formBSubmitCount += 1;
+      if (window.__preventFormBSubmit) {{
+        event.preventDefault();
+        window.__formBPreventedCount += 1;
+      }}
+    }});
+
+    window.addEventListener('hashchange', function () {{
+      window.__hashchangeCount += 1;
+    }});
+    window.addEventListener('popstate', function () {{
+      window.__popstateCount += 1;
+    }});
+
+    window.editFormA = function (value) {{
+      const el = document.getElementById('form-a-textarea');
+      if (!el) return false;
+      el.focus();
+      el.value = String(value);
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      return true;
+    }};
+
+    window.editFormB = function (value) {{
+      const el = document.getElementById('form-b-input');
+      if (!el) return false;
+      el.focus();
+      el.value = String(value);
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      return true;
+    }};
+
+    window.editStandaloneEditor = function (value) {{
+      const el = document.getElementById('standalone-editor');
+      if (!el) return false;
+      el.focus();
+      el.textContent = String(value);
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      return true;
+    }};
+
+    window.submitFormB = function (shouldPreventDefault) {{
+      const formB = document.getElementById('form-b');
+      if (!formB) return {{ submitted: false, prevented: false }};
+      window.__preventFormBSubmit = Boolean(shouldPreventDefault);
+      if (typeof formB.requestSubmit === 'function') {{
+        formB.requestSubmit();
+      }} else {{
+        const ev = new Event('submit', {{ bubbles: true, cancelable: true }});
+        formB.dispatchEvent(ev);
+      }}
+      return {{ submitted: true, prevented: Boolean(shouldPreventDefault) }};
+    }};
+
+    window.resetFormB = function () {{
+      const formB = document.getElementById('form-b');
+      if (!formB) return false;
+      formB.reset();
+      return true;
+    }};
+
+    window.resetFormA = function () {{
+      const formA = document.getElementById('form-a');
+      if (!formA) return false;
+      formA.reset();
+      return true;
+    }};
+
+    window.triggerHashRoute = function (hashValue) {{
+      const target = String(hashValue || '#section-a142');
+      window.location.hash = target.startsWith('#') ? target : ('#' + target);
+      return window.location.hash;
+    }};
+
+    window.triggerPushAndPopState = function () {{
+      history.pushState({{ step: 1 }}, '', '/phase62/multi-form-dirty?step=1#pushed');
+      history.back();
+      return true;
+    }};
+
+    window.getMultiFormValues = function () {{
+      return {{
+        formA: document.getElementById('form-a-textarea')?.value || '',
+        formB: document.getElementById('form-b-input')?.value || '',
+        standalone: document.getElementById('standalone-editor')?.textContent || '',
+        hash: window.location.hash || '',
+        hashchangeCount: window.__hashchangeCount,
+        popstateCount: window.__popstateCount,
+        formBSubmitCount: window.__formBSubmitCount,
+        formBPreventedCount: window.__formBPreventedCount
+      }};
+    }};
+  </script>
+</body>
+</html>
+"""
+
+    def _render_phase62_uncertain_activity(self, label: str, path_count: int, load_id: str) -> str:
+        esc_label = html.escape(label)
+        esc_load = html.escape(load_id)
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 6.2 Uncertain Activity & Conservative Protection (A143)</title>
+</head>
+<body data-server-label="{esc_label}">
+  <h1>Uncertain Activity Protection Fixture (A143)</h1>
+  <p>Request: <span id="request-count">{path_count}</span> · Load ID: <span id="load-id">{esc_load}</span></p>
+
+  <form id="uncertain-upload-form" method="POST" action="/phase62/upload-slow?delayMs=1200" enctype="multipart/form-data">
+    <input id="uncertain-file" type="file" name="attachment" />
+  </form>
+
+  <div id="drop-zone" style="width:240px;height:80px;border:1px dashed #666;padding:12px;">Drop files here</div>
+  <div id="uncertain-status">idle</div>
+
+  <script>
+    window.__originalGetElementsByTagName = document.getElementsByTagName.bind(document);
+    window.__dropObservedCount = 0;
+
+    document.getElementById('drop-zone').addEventListener('drop', function (event) {{
+      event.preventDefault();
+      window.__dropObservedCount += 1;
+      const el = document.getElementById('uncertain-status');
+      if (el) el.textContent = 'dropped:' + window.__dropObservedCount;
+    }});
+
+    window.installThrowingGetElementsByTagName = function () {{
+      document.getElementsByTagName = function () {{
+        throw new Error('synthetic-dom-probe-failure');
+      }};
+      return true;
+    }};
+
+    window.restoreGetElementsByTagName = function () {{
+      if (window.__originalGetElementsByTagName) {{
+        document.getElementsByTagName = window.__originalGetElementsByTagName;
+      }}
+      return true;
+    }};
+
+    window.selectSyntheticFile = function (filename, content) {{
+      const input = document.getElementById('uncertain-file');
+      if (!input || typeof DataTransfer !== 'function') return false;
+      const dt = new DataTransfer();
+      dt.items.add(new File([String(content || 'synthetic-payload')], String(filename || 'upload.bin'), {{ type: 'text/plain' }}));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      const el = document.getElementById('uncertain-status');
+      if (el) el.textContent = 'selected:' + input.files.length;
+      return input.files.length > 0;
+    }};
+
+    window.clearSelectedFileInputWithoutReset = function () {{
+      const input = document.getElementById('uncertain-file');
+      if (!input || typeof DataTransfer !== 'function') return false;
+      const empty = new DataTransfer();
+      input.files = empty.files;
+      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      const el = document.getElementById('uncertain-status');
+      if (el) el.textContent = 'cleared:' + input.files.length;
+      return input.files.length === 0;
+    }};
+
+    window.triggerSyntheticFileDrop = function (filename, content) {{
+      const dropZone = document.getElementById('drop-zone');
+      if (!dropZone || typeof DataTransfer !== 'function') return {{ dispatched: false, fileCount: 0 }};
+      const dt = new DataTransfer();
+      dt.items.add(new File([String(content || 'dropped-payload')], String(filename || 'dropped.txt'), {{ type: 'text/plain' }}));
+      let ev;
+      try {{
+        ev = new DragEvent('drop', {{ bubbles: true, cancelable: true, dataTransfer: dt }});
+      }} catch (_err) {{
+        ev = new Event('drop', {{ bubbles: true, cancelable: true }});
+        Object.defineProperty(ev, 'dataTransfer', {{ value: dt, configurable: true }});
+      }}
+      if (!ev.dataTransfer || !ev.dataTransfer.files || ev.dataTransfer.files.length === 0) {{
+        try {{
+          Object.defineProperty(ev, 'dataTransfer', {{ value: dt, configurable: true }});
+        }} catch (_err) {{}}
+      }}
+      dropZone.dispatchEvent(ev);
+      const count = ev.dataTransfer && ev.dataTransfer.files ? ev.dataTransfer.files.length : 0;
+      return {{ dispatched: true, fileCount: count }};
     }};
   </script>
 </body>

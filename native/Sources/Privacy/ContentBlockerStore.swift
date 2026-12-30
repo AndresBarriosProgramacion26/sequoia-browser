@@ -63,6 +63,13 @@ public final class ContentBlockerStore: ContentBlockingManaging {
     nonisolated public static let manifestFilename = "sequoia-rules-manifest.json"
     nonisolated public static let identifierPrefix = "local.sequoia.browser.content-blocker."
     nonisolated public static let maxWebKitRuleCount = 150_000
+    nonisolated private static let allowedActionTypes: Set<String> = [
+        "block",
+        "block-cookies",
+        "css-display-none",
+        "ignore-previous-rules",
+        "make-https",
+    ]
 
     public let storeDirectoryURL: URL
     public private(set) var status: ContentBlockerStatus = .compiling
@@ -585,9 +592,10 @@ public final class ContentBlockerStore: ContentBlockingManaging {
         }
         do {
             let manifest = try JSONDecoder().decode(ContentBlockerManifest.self, from: data)
-            guard !manifest.identifier.isEmpty,
-                  !manifest.fallbackIdentifier.isEmpty,
-                  !manifest.version.isEmpty,
+            guard manifest.identifier.hasPrefix(identifierPrefix),
+                  manifest.fallbackIdentifier.hasPrefix(identifierPrefix),
+                  !manifest.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !manifest.license.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   manifest.primaryRuleCount > 0,
                   manifest.fallbackRuleCount > 0
             else {
@@ -650,10 +658,27 @@ public final class ContentBlockerStore: ContentBlockingManaging {
         }
 
         for rule in rulesArray {
-            guard rule["trigger"] is [String: Any], rule["action"] is [String: Any] else {
+            guard let trigger = rule["trigger"] as? [String: Any],
+                  let action = rule["action"] as? [String: Any],
+                  let urlFilter = trigger["url-filter"] as? String,
+                  !urlFilter.isEmpty,
+                  urlFilter.utf8.allSatisfy({ $0 < 0x80 }),
+                  !(trigger["if-domain"] != nil && trigger["unless-domain"] != nil),
+                  let actionType = action["type"] as? String,
+                  allowedActionTypes.contains(actionType)
+            else {
                 return .failure(
                     ValidationFailure(message: "\(label) ruleset contains an invalid rule entry.")
                 )
+            }
+            if actionType == "css-display-none" {
+                guard let selector = action["selector"] as? String,
+                      !selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else {
+                    return .failure(
+                        ValidationFailure(message: "\(label) ruleset css-display-none entry is missing selector.")
+                    )
+                }
             }
         }
 

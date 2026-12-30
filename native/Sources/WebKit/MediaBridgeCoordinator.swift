@@ -31,6 +31,7 @@ public final class WeakMediaScriptMessageHandler: NSObject, WKScriptMessageHandl
 public enum MediaBridgeEvent: Sendable, Equatable {
     case snapshot(WebMediaSnapshot)
     case cleared(tabID: UUID, documentGeneration: Int)
+    case dirtyForm(tabID: UUID, state: TabDirtyFormState)
 }
 
 public enum MediaBridgeValidationResult: Sendable, Equatable {
@@ -63,9 +64,14 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         WKContentWorld.world(name: MediaBridgeConfiguration.contentWorldName)
     }
 
+    /// A131: Fixture hooks are strictly opt-in for hosted tests (`runtime.isRunningTests == true`),
+    /// NEVER enabled in `.standard`, `.isolatedProfile`, or `.isolatedPersistentProfile`.
+    public let allowFixtureHooks: Bool
+
     public var resolveTabContext: (@MainActor (WKWebView) -> (context: TabContext, expectedWebView: WKWebView)?)?
     public var onSnapshot: (@MainActor (WebMediaSnapshot) -> Void)?
     public var onCleared: (@MainActor (UUID) -> Void)?
+    public var onDirtyFormState: (@MainActor (UUID, TabDirtyFormState) -> Void)?
 
     private var attachedWebViewIDs: Set<ObjectIdentifier> = []
     private var weakHandlersByTab: [UUID: WeakHandlerBox] = [:]
@@ -73,10 +79,24 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
     private var documentGenerationByTab: [UUID: Int] = [:]
     private var lastSnapshotByTab: [UUID: WebMediaSnapshot] = [:]
     private var lastProgressTimestampByTab: [UUID: Date] = [:]
+    /// Tracks tabs that have reported active video/audio/PiP/fullscreen media so teardown only sends
+    /// `pauseAllMediaPlayback` / `closeAllMediaPresentations` IPC when media was actually active (A134).
+    private var tabsWithMediaActivity: Set<UUID> = []
     private var cachedScriptSource: String?
     private var hasAttemptedScriptLoad = false
 
-    public init() {}
+    public init(allowFixtureHooks: Bool = false) {
+        self.allowFixtureHooks = allowFixtureHooks
+    }
+
+    /// Prepares the isolated-world `media-bridge.js` source, prepending the test fixture gate ONLY
+    /// when `allowFixtureHooks == true` (A131).
+    public static func preparedBridgeScriptSource(rawSource: String, allowFixtureHooks: Bool) -> String {
+        guard allowFixtureHooks else {
+            return rawSource
+        }
+        return "globalThis.__sequoiaAllowFixtureHooks = true;\n" + rawSource
+    }
 
     /// Loads `media-bridge.js` from `Bundle.main` (checking `Scripts/` first, then bundle root).
     public static func loadBridgeScriptSource(bundle: Bundle = .main) -> String? {
@@ -105,7 +125,8 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         to webView: WKWebView,
         tabID: UUID,
         bundle: Bundle = .main,
-        scriptSourceOverride: String? = nil
+        scriptSourceOverride: String? = nil,
+        allowFixtureHooksOverride: Bool? = nil
     ) {
         let objectID = ObjectIdentifier(webView)
         guard !attachedWebViewIDs.contains(objectID) else {
@@ -124,24 +145,29 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         controller.add(weakHandler, contentWorld: world, name: MediaBridgeConfiguration.messageHandlerName)
         weakHandlersByTab[tabID] = WeakHandlerBox(handler: weakHandler)
 
-        let source: String?
+        let rawSource: String?
         if let scriptSourceOverride {
-            source = scriptSourceOverride
+            rawSource = scriptSourceOverride
         } else {
             if !hasAttemptedScriptLoad {
                 hasAttemptedScriptLoad = true
                 cachedScriptSource = Self.loadBridgeScriptSource(bundle: bundle)
             }
-            source = cachedScriptSource
+            rawSource = cachedScriptSource
         }
 
-        if let source, !source.isEmpty {
+        let effectiveAllowFixtureHooks = allowFixtureHooksOverride ?? allowFixtureHooks
+        if let rawSource, !rawSource.isEmpty {
+            let finalSource = Self.preparedBridgeScriptSource(
+                rawSource: rawSource,
+                allowFixtureHooks: effectiveAllowFixtureHooks
+            )
             let alreadyInstalled = controller.userScripts.contains { existing in
-                existing.source == source && existing.isForMainFrameOnly
+                existing.source == finalSource && existing.isForMainFrameOnly
             }
             if !alreadyInstalled {
                 let userScript = WKUserScript(
-                    source: source,
+                    source: finalSource,
                     injectionTime: .atDocumentEnd,
                     forMainFrameOnly: true,
                     in: world
@@ -170,6 +196,17 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         documentGenerationByTab.removeValue(forKey: tabID)
         lastSnapshotByTab.removeValue(forKey: tabID)
         lastProgressTimestampByTab.removeValue(forKey: tabID)
+        tabsWithMediaActivity.remove(tabID)
+    }
+
+    /// Returns `true` if `tabID` has reported any active video/audio/PiP/fullscreen media in its current lifetime.
+    public func hadMediaActivity(for tabID: UUID) -> Bool {
+        tabsWithMediaActivity.contains(tabID)
+    }
+
+    /// Marks `tabID` as having active media/presentation state so teardown closes media presentations cleanly.
+    public func markMediaActivity(for tabID: UUID) {
+        tabsWithMediaActivity.insert(tabID)
     }
 
     /// Advances the monotonic document generation for `tabID` (invalidating stale messages with lower `documentGeneration`).
@@ -201,36 +238,57 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         (navigationEpochByTab[tabID] ?? 0) + (documentGenerationByTab[tabID] ?? 0)
     }
 
+    /// Synchronizes the generation floor when a pre-validated snapshot is injected directly
+    /// (e.g. unit tests) while still rejecting stale snapshots from an older document generation.
+    internal func syncAcceptedSnapshotGeneration(_ snapshotGeneration: Int, for tabID: UUID) -> Bool {
+        let current = currentDocumentGeneration(for: tabID)
+        guard snapshotGeneration >= current else {
+            return false
+        }
+        if snapshotGeneration > current {
+            let epoch = navigationEpochByTab[tabID] ?? 0
+            documentGenerationByTab[tabID] = max(documentGenerationByTab[tabID] ?? 0, snapshotGeneration - epoch)
+        }
+        return true
+    }
+
     // MARK: - WKScriptMessage Reception
 
     public func handleMediaScriptMessage(_ message: WKScriptMessage) {
-        guard message.name == MediaBridgeConfiguration.messageHandlerName,
-              let webView = message.webView,
-              let resolved = resolveTabContext?(webView)
-        else {
-            return
-        }
+        autoreleasepool {
+            guard message.name == MediaBridgeConfiguration.messageHandlerName,
+                  let webView = message.webView,
+                  let resolved = resolveTabContext?(webView)
+            else {
+                return
+            }
 
-        let frameOrigin = Self.normalizedOrigin(from: message.frameInfo.securityOrigin)
-        let result = validateAndParse(
-            payload: message.body,
-            tabID: resolved.context.tabID,
-            identity: resolved.context.identity,
-            webViewMatches: (webView === resolved.expectedWebView),
-            isMainFrame: message.frameInfo.isMainFrame,
-            expectedWebViewURL: webView.url ?? resolved.context.expectedURL,
-            frameOrigin: frameOrigin
-        )
+            let frameOrigin = Self.normalizedOrigin(from: message.frameInfo.securityOrigin)
+            let result = validateAndParse(
+                payload: message.body,
+                tabID: resolved.context.tabID,
+                identity: resolved.context.identity,
+                webViewMatches: (webView === resolved.expectedWebView),
+                isMainFrame: message.frameInfo.isMainFrame,
+                expectedWebViewURL: webView.url ?? resolved.context.expectedURL,
+                frameOrigin: frameOrigin
+            )
 
-        guard case .accepted(let event) = result else {
-            return
-        }
+            guard case .accepted(let event) = result else {
+                return
+            }
 
-        switch event {
-        case .snapshot(let snapshot):
-            onSnapshot?(snapshot)
-        case .cleared(let tabID, _):
-            onCleared?(tabID)
+            switch event {
+            case .snapshot(let snapshot):
+                if snapshot.hasVideo || snapshot.isPlaying || snapshot.isSystemPiP || snapshot.isElementFullscreen {
+                    tabsWithMediaActivity.insert(snapshot.tabID)
+                }
+                onSnapshot?(snapshot)
+            case .cleared(let tabID, _):
+                onCleared?(tabID)
+            case .dirtyForm(let tabID, let state):
+                onDirtyFormState?(tabID, state)
+            }
         }
     }
 
@@ -303,7 +361,9 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
             effectiveGen = currentGen
         }
 
-        // Handle explicit cleared signal immediately (never rate-limited).
+        let snapshotGeneration = (navigationEpochByTab[tabID] ?? 0) + effectiveGen
+
+        // Handle explicit cleared and dirtyForm signals immediately (never rate-limited).
         if let rawType = dict["type"] {
             guard let eventType = rawType as? String, eventType.count <= 32 else {
                 return .rejected("Invalid event type field.")
@@ -312,7 +372,20 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
             if normalizedType == "cleared" || normalizedType == "clear" {
                 lastSnapshotByTab.removeValue(forKey: tabID)
                 lastProgressTimestampByTab.removeValue(forKey: tabID)
-                return .accepted(.cleared(tabID: tabID, documentGeneration: effectiveGen))
+                return .accepted(.cleared(tabID: tabID, documentGeneration: snapshotGeneration))
+            }
+            if normalizedType == "dirtyform" || normalizedType == "dirty_form" {
+                guard let hasUnsavedChanges = Self.strictBool(from: dict["hasUnsavedChanges"]),
+                      let hasBeforeUnloadHandler = Self.strictBool(from: dict["hasBeforeUnloadHandler"])
+                else {
+                    return .rejected("dirtyForm payload requires strict boolean 'hasUnsavedChanges' and 'hasBeforeUnloadHandler'.")
+                }
+                let dirtyState = TabDirtyFormState(
+                    hasUnsavedChanges: hasUnsavedChanges,
+                    hasBeforeUnloadHandler: hasBeforeUnloadHandler,
+                    updatedAt: now
+                )
+                return .accepted(.dirtyForm(tabID: tabID, state: dirtyState))
             }
             guard normalizedType == "state" || normalizedType == "update" || normalizedType == "snapshot" else {
                 return .rejected("Unsupported media bridge event type '\(normalizedType)'.")
@@ -462,10 +535,111 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
             unavailableReason = nil
         }
 
+        // Phase 6.1 diagnostic & eligibility fields (strictly typed when present, safe defaults when omitted).
+        let isElementFullscreen: Bool
+        if let rawFS = dict["isElementFullscreen"], !(rawFS is NSNull) {
+            guard let parsed = Self.strictBool(from: rawFS) else {
+                return .rejected("Invalid boolean 'isElementFullscreen'.")
+            }
+            isElementFullscreen = parsed
+        } else {
+            isElementFullscreen = false
+        }
+
+        let hasTrustedMediaIntent: Bool?
+        if let rawTrusted = dict["hasTrustedMediaIntent"], !(rawTrusted is NSNull) {
+            guard let parsed = Self.strictBool(from: rawTrusted) else {
+                return .rejected("Invalid boolean 'hasTrustedMediaIntent'.")
+            }
+            hasTrustedMediaIntent = parsed
+        } else {
+            hasTrustedMediaIntent = nil
+        }
+
+        let readyState: Int
+        if let rawReady = dict["readyState"], !(rawReady is NSNull) {
+            guard let parsed = Self.strictNonNegativeInt(from: rawReady) else {
+                return .rejected("Invalid integer 'readyState'.")
+            }
+            readyState = min(parsed, 4)
+        } else {
+            readyState = 0
+        }
+
+        let networkState: Int
+        if let rawNet = dict["networkState"], !(rawNet is NSNull) {
+            guard let parsed = Self.strictNonNegativeInt(from: rawNet) else {
+                return .rejected("Invalid integer 'networkState'.")
+            }
+            networkState = min(parsed, 4)
+        } else {
+            networkState = 0
+        }
+
+        let totalVideoFrames: Int
+        if let rawTotalFrames = dict["totalVideoFrames"], !(rawTotalFrames is NSNull) {
+            guard let parsed = Self.strictNonNegativeInt(from: rawTotalFrames) else {
+                return .rejected("Invalid integer 'totalVideoFrames'.")
+            }
+            totalVideoFrames = parsed
+        } else {
+            totalVideoFrames = 0
+        }
+
+        let droppedVideoFrames: Int
+        if let rawDroppedFrames = dict["droppedVideoFrames"], !(rawDroppedFrames is NSNull) {
+            guard let parsed = Self.strictNonNegativeInt(from: rawDroppedFrames) else {
+                return .rejected("Invalid integer 'droppedVideoFrames'.")
+            }
+            droppedVideoFrames = parsed
+        } else {
+            droppedVideoFrames = 0
+        }
+
+        let videoRectValid: Bool
+        if let rawRectValid = dict["videoRectValid"], !(rawRectValid is NSNull) {
+            guard let parsed = Self.strictBool(from: rawRectValid) else {
+                return .rejected("Invalid boolean 'videoRectValid'.")
+            }
+            videoRectValid = parsed
+        } else {
+            videoRectValid = true
+        }
+
+        let playbackRate: Double
+        if let rawRate = dict["playbackRate"], !(rawRate is NSNull) {
+            guard let parsed = Self.strictFiniteDouble(from: rawRate), parsed >= 0, parsed <= 16.0 else {
+                return .rejected("Invalid 'playbackRate' (must be finite in 0...16).")
+            }
+            playbackRate = parsed
+        } else {
+            playbackRate = 1.0
+        }
+
+        let hasActiveCaptionTrack: Bool
+        if let rawCaptions = dict["hasActiveCaptionTrack"], !(rawCaptions is NSNull) {
+            guard let parsed = Self.strictBool(from: rawCaptions) else {
+                return .rejected("Invalid boolean 'hasActiveCaptionTrack'.")
+            }
+            hasActiveCaptionTrack = parsed
+        } else {
+            hasActiveCaptionTrack = false
+        }
+
+        let isLooping: Bool
+        if let rawLooping = dict["isLooping"], !(rawLooping is NSNull) {
+            guard let parsed = Self.strictBool(from: rawLooping) else {
+                return .rejected("Invalid boolean 'isLooping'.")
+            }
+            isLooping = parsed
+        } else {
+            isLooping = false
+        }
+
         let snapshot = WebMediaSnapshot(
             tabID: tabID,
             identity: identity,
-            documentGeneration: effectiveGen,
+            documentGeneration: snapshotGeneration,
             origin: expectedOrigin,
             title: safeTitle,
             isPlaying: isPlaying,
@@ -482,6 +656,16 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
             isUserInitiated: isUserInitiated,
             canControl: canControl,
             unavailableReason: unavailableReason,
+            isElementFullscreen: isElementFullscreen,
+            hasTrustedMediaIntent: hasTrustedMediaIntent,
+            readyState: readyState,
+            networkState: networkState,
+            totalVideoFrames: totalVideoFrames,
+            droppedVideoFrames: droppedVideoFrames,
+            videoRectValid: videoRectValid,
+            playbackRate: playbackRate,
+            hasActiveCaptionTrack: hasActiveCaptionTrack,
+            isLooping: isLooping,
             updatedAt: now
         )
 
@@ -502,24 +686,243 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
     // MARK: - Typed Command Dispatch (Zero String Interpolation)
 
     /// Dispatches a typed `MediaBridgeCommand` into the isolated `WKContentWorld` using
-    /// `callAsyncJavaScript` structured arguments.
+    /// `callAsyncJavaScript` structured arguments (fire-and-forget convenience).
     @discardableResult
     public func dispatch(_ command: MediaBridgeCommand, to webView: WKWebView) -> Bool {
+        autoreleasepool {
+            guard let encoded = Self.encodeCommandArguments(command) else {
+                return false
+            }
+
+            webView.callAsyncJavaScript(
+                "return window.__sequoiaMediaBridgeControl ? window.__sequoiaMediaBridgeControl.execute(action, value) : { status: 'unavailableMedia', detail: 'Media bridge unavailable.' };",
+                arguments: [
+                    "action": encoded.action,
+                    "value": encoded.value,
+                ],
+                in: nil,
+                in: Self.contentWorld,
+                completionHandler: nil
+            )
+            return true
+        }
+    }
+
+    /// Typed async command dispatch (A96): awaits the isolated-world bridge Promise with bounded
+    /// timeout, checks optional document generation before/after dispatch, and never swallows rejections.
+    public func dispatchAsync(
+        _ command: MediaBridgeCommand,
+        to webView: WKWebView,
+        expectedTabID: UUID? = nil,
+        expectedDocumentGeneration: Int? = nil,
+        timeoutSeconds: TimeInterval = 3.0
+    ) async -> MediaBridgeCommandResult {
         guard let encoded = Self.encodeCommandArguments(command) else {
-            return false
+            return MediaBridgeCommandResult(status: .invalidState, detail: "Invalid command arguments.")
         }
 
-        webView.callAsyncJavaScript(
-            "return window.__sequoiaMediaBridgeControl ? window.__sequoiaMediaBridgeControl.execute(action, value) : false;",
-            arguments: [
-                "action": encoded.action,
-                "value": encoded.value,
-            ],
-            in: nil,
-            in: Self.contentWorld,
-            completionHandler: nil
-        )
-        return true
+        if let expectedTabID,
+           let expectedDocumentGeneration,
+           currentDocumentGeneration(for: expectedTabID) != expectedDocumentGeneration
+        {
+            return MediaBridgeCommandResult(
+                status: .expiredDocument,
+                detail: "Document generation changed before dispatch."
+            )
+        }
+
+        let boundedTimeout = max(0.05, timeoutSeconds)
+        final class ContinuationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<MediaBridgeCommandResult, Never>?
+            private var timerTask: Task<Void, Never>?
+            private var isResolved = false
+
+            func install(
+                continuation: CheckedContinuation<MediaBridgeCommandResult, Never>,
+                timerTask: Task<Void, Never>
+            ) {
+                lock.lock()
+                if isResolved {
+                    lock.unlock()
+                    timerTask.cancel()
+                    continuation.resume(
+                        returning: MediaBridgeCommandResult(
+                            status: .expiredDocument,
+                            detail: "Command cancelled before dispatch."
+                        )
+                    )
+                    return
+                }
+                self.continuation = continuation
+                self.timerTask = timerTask
+                lock.unlock()
+            }
+
+            func resolve(with result: MediaBridgeCommandResult) {
+                lock.lock()
+                guard !isResolved else {
+                    lock.unlock()
+                    return
+                }
+                isResolved = true
+                let cont = continuation
+                let timer = timerTask
+                continuation = nil
+                timerTask = nil
+                lock.unlock()
+                timer?.cancel()
+                cont?.resume(returning: result)
+            }
+        }
+
+        let actionName = encoded.action
+        let box = ContinuationBox()
+        let rawResult: MediaBridgeCommandResult = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timerTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(boundedTimeout))
+                    box.resolve(
+                        with: MediaBridgeCommandResult(
+                            status: .timeout,
+                            detail: "Timed out waiting for media bridge command '\(actionName)'."
+                        )
+                    )
+                }
+                box.install(continuation: continuation, timerTask: timerTask)
+
+                autoreleasepool {
+                    webView.callAsyncJavaScript(
+                        "return window.__sequoiaMediaBridgeControl ? window.__sequoiaMediaBridgeControl.execute(action, value) : { status: 'unavailableMedia', detail: 'Media bridge unavailable.' };",
+                        arguments: [
+                            "action": encoded.action,
+                            "value": encoded.value,
+                        ],
+                        in: nil,
+                        in: Self.contentWorld
+                    ) { result in
+                        autoreleasepool {
+                            box.resolve(with: Self.decodeCommandResult(result))
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            box.resolve(
+                with: MediaBridgeCommandResult(
+                    status: .expiredDocument,
+                    detail: "Media bridge command '\(actionName)' cancelled."
+                )
+            )
+        }
+
+        if let expectedTabID,
+           let expectedDocumentGeneration,
+           currentDocumentGeneration(for: expectedTabID) != expectedDocumentGeneration
+        {
+            return MediaBridgeCommandResult(
+                status: .expiredDocument,
+                detail: "Document navigated while command was in flight."
+            )
+        }
+        return rawResult
+    }
+
+    /// Pure decoder translating `WKWebView.callAsyncJavaScript` results into a typed `MediaBridgeCommandResult`.
+    public static func decodeCommandResult(_ result: Result<Any, any Error>) -> MediaBridgeCommandResult {
+        switch result {
+        case .failure(let error):
+            let nsError = error as NSError
+            let detail = nsError.localizedDescription
+            let lowered = detail.lowercased()
+            if nsError.domain == WKErrorDomain && (nsError.code == WKError.webViewInvalidated.rawValue || nsError.code == WKError.webContentProcessTerminated.rawValue) {
+                return MediaBridgeCommandResult(status: .expiredDocument, detail: detail)
+            }
+            if lowered.contains("notallowederror") || lowered.contains("user gesture") || lowered.contains("user activation") {
+                return MediaBridgeCommandResult(status: .userActivationRequired, detail: detail)
+            }
+            if lowered.contains("not supported") || lowered.contains("notsupportederror") {
+                return MediaBridgeCommandResult(status: .unsupported, detail: detail)
+            }
+            return MediaBridgeCommandResult(status: .rejectedPromise, detail: detail)
+
+        case .success(let value):
+            if let dict = value as? [String: Any] {
+                let status: MediaBridgeCommandStatus
+                if let rawStatus = dict["status"] as? String,
+                   let parsedStatus = MediaBridgeCommandStatus(rawValue: rawStatus)
+                {
+                    status = parsedStatus
+                } else if let ok = strictBool(from: dict["ok"]) {
+                    if ok {
+                        status = .success
+                    } else {
+                        let reason = ((dict["detail"] as? String) ?? (dict["reason"] as? String) ?? "").lowercased()
+                        if reason.contains("gesture") || reason.contains("activation") {
+                            status = .userActivationRequired
+                        } else if reason.contains("unavailable") || reason.contains("not supported") {
+                            status = .unsupported
+                        } else if reason.contains("no controllable") || reason.contains("no active") {
+                            status = .unavailableMedia
+                        } else {
+                            status = .invalidState
+                        }
+                    }
+                } else {
+                    status = .invalidState
+                }
+
+                let rawDetail = (dict["detail"] as? String) ?? (dict["reason"] as? String)
+                let detail = rawDetail.map { sanitizeBoundedText($0, maxLength: MediaBridgeConfiguration.maxTitleLength) }
+                let presentationMode = (dict["presentationMode"] as? String).map { sanitizeBoundedText($0, maxLength: 64) }
+                let isPlaying = strictBool(from: dict["isPlaying"])
+                let isMuted = strictBool(from: dict["isMuted"])
+                let currentTime = strictFiniteDouble(from: dict["currentTime"])
+                let totalVideoFrames = strictNonNegativeInt(from: dict["totalVideoFrames"])
+                let videoRectValid = strictBool(from: dict["videoRectValid"])
+                let hasUnsavedChanges = strictBool(from: dict["hasUnsavedChanges"])
+                let hasBeforeUnloadHandler = strictBool(from: dict["hasBeforeUnloadHandler"])
+                let isPaused = strictBool(from: dict["isPaused"])
+                let isSeeking = strictBool(from: dict["isSeeking"])
+                let isEnded = strictBool(from: dict["isEnded"])
+                let isLooping = strictBool(from: dict["isLooping"])
+                let readyState = strictNonNegativeInt(from: dict["readyState"])
+                let networkState = strictNonNegativeInt(from: dict["networkState"])
+                let hasActiveUploadOrFileSelection = strictBool(from: dict["hasActiveUploadOrFileSelection"])
+                let hasActiveRealtimeCaptureOrRTC = strictBool(from: dict["hasActiveRealtimeCaptureOrRTC"])
+                let isActivityProbeComplete = strictBool(from: dict["isActivityProbeComplete"])
+                let hasUncertainActivity = strictBool(from: dict["hasUncertainActivity"])
+
+                return MediaBridgeCommandResult(
+                    status: status,
+                    detail: detail?.isEmpty == true ? nil : detail,
+                    presentationMode: presentationMode?.isEmpty == true ? nil : presentationMode,
+                    isPlaying: isPlaying,
+                    isMuted: isMuted,
+                    currentTime: currentTime,
+                    totalVideoFrames: totalVideoFrames,
+                    videoRectValid: videoRectValid,
+                    hasUnsavedChanges: hasUnsavedChanges,
+                    hasBeforeUnloadHandler: hasBeforeUnloadHandler,
+                    isPaused: isPaused,
+                    isSeeking: isSeeking,
+                    isEnded: isEnded,
+                    isLooping: isLooping,
+                    readyState: readyState,
+                    networkState: networkState,
+                    hasActiveUploadOrFileSelection: hasActiveUploadOrFileSelection,
+                    hasActiveRealtimeCaptureOrRTC: hasActiveRealtimeCaptureOrRTC,
+                    isActivityProbeComplete: isActivityProbeComplete,
+                    hasUncertainActivity: hasUncertainActivity
+                )
+            }
+            if let ok = strictBool(from: value) {
+                return ok
+                    ? MediaBridgeCommandResult(status: .success)
+                    : MediaBridgeCommandResult(status: .unavailableMedia, detail: "Media bridge control unavailable.")
+            }
+            return MediaBridgeCommandResult(status: .invalidState, detail: "Unexpected media bridge response payload.")
+        }
     }
 
     /// Pure command argument encoder exposed for unit testing finite bounds & command mapping.
@@ -549,8 +952,18 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
             return ("exitFloatingPresentation", NSNull())
         case .requestFullscreen:
             return ("requestFullscreen", NSNull())
+        case .exitFullscreen:
+            return ("exitFullscreen", NSNull())
         case .requestSystemPiP:
             return ("requestSystemPiP", NSNull())
+        case .exitSystemPiP:
+            return ("exitSystemPiP", NSNull())
+        case .reconcilePresentation:
+            return ("reconcilePresentation", NSNull())
+        case .probeVideoFrames:
+            return ("probeVideoFrames", NSNull())
+        case .probeDirtyFormState:
+            return ("probeDirtyFormState", NSNull())
         }
     }
 
@@ -606,6 +1019,12 @@ public final class MediaBridgeCoordinator: MediaBridgeMessageReceiving {
         if previous.videoWidth != next.videoWidth || previous.videoHeight != next.videoHeight { return true }
         if previous.isPrimaryCandidate != next.isPrimaryCandidate { return true }
         if previous.isSystemPiP != next.isSystemPiP { return true }
+        if previous.isElementFullscreen != next.isElementFullscreen { return true }
+        if previous.hasTrustedMediaIntent != next.hasTrustedMediaIntent { return true }
+        if previous.videoRectValid != next.videoRectValid { return true }
+        if previous.hasActiveCaptionTrack != next.hasActiveCaptionTrack { return true }
+        if previous.isLooping != next.isLooping { return true }
+        if abs(previous.playbackRate - next.playbackRate) > 0.01 { return true }
         if previous.canControl != next.canControl { return true }
         if previous.unavailableReason != next.unavailableReason { return true }
         return false

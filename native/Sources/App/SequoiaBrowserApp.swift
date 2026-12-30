@@ -12,10 +12,110 @@ private enum SequoiaLifecycleSignpost {
 private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var engine: BrowserEngine?
     weak var musicController: MusicController?
+    weak var powerState: AppPowerState?
     var preferencesStore: PreferencesStore?
     var runtime: RuntimeEnvironment?
     var isRunningTests = false
     private var terminationCoordinator: AppTerminationCoordinator?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var hasInstalledSystemObservers = false
+
+    func installSystemPowerAndMemoryObserversIfNeeded() {
+        guard !isRunningTests, !hasInstalledSystemObservers else { return }
+        hasInstalledSystemObservers = true
+
+        // A121: Real macOS memory-pressure caller (respects OFF-by-default hibernation threshold!).
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let engine = self.engine else { return }
+                Task { @MainActor in
+                    await engine.handleSystemMemoryPressureSafely()
+                }
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+
+        let center = NotificationCenter.default
+        let lowPowerObs = center.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                self?.powerState?.updateLowPowerMode(isLowPower)
+                self?.syncPowerStateToSubsystems()
+            }
+        }
+        let thermalObs = center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.powerState?.updateThermalState(ProcessInfo.processInfo.thermalState)
+                self?.syncPowerStateToSubsystems()
+            }
+        }
+        let occlusionObs = center.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshWindowVisibilityState()
+            }
+        }
+        let minObs = center.addObserver(
+            forName: NSWindow.didMiniaturizeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshWindowVisibilityState()
+            }
+        }
+        let deminObs = center.addObserver(
+            forName: NSWindow.didDeminiaturizeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshWindowVisibilityState()
+            }
+        }
+        notificationObservers = [lowPowerObs, thermalObs, occlusionObs, minObs, deminObs]
+        syncPowerStateToSubsystems()
+    }
+
+    private func refreshWindowVisibilityState() {
+        let appWindows = NSApplication.shared.windows.filter { $0.canBecomeMain }
+        guard !appWindows.isEmpty else { return }
+        let anyVisible = appWindows.contains { !$0.isMiniaturized && $0.occlusionState.contains(.visible) }
+        let allMiniaturized = appWindows.allSatisfy(\.isMiniaturized)
+        powerState?.updateWindowOccluded(!anyVisible)
+        powerState?.updateWindowMiniaturized(allMiniaturized)
+        syncPowerStateToSubsystems()
+    }
+
+    private func syncPowerStateToSubsystems() {
+        let isLowPower = powerState?.isLowPowerModeEnabled ?? ProcessInfo.processInfo.isLowPowerModeEnabled
+        let isHidden = powerState?.isEffectivelyHidden ?? false
+        musicController?.setPowerState(isLowPowerMode: isLowPower, isOccluded: isHidden)
+    }
+
+    func teardownSystemObservers() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        for obs in notificationObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        notificationObservers.removeAll()
+        hasInstalledSystemObservers = false
+    }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
         !(runtime?.isDisposableProfile ?? RuntimeEnvironment.detect().isDisposableProfile)
@@ -24,6 +124,21 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isRunningTests, let engine else {
             return .terminateNow
+        }
+
+        // A93: Ask once before discarding reasonably detected unsaved form edits on quit.
+        if engine.hasAnyTabWithUnsavedChanges {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Leave this page?"
+            alert.informativeText = "One or more open tabs have changes you made that may not be saved."
+            alert.addButton(withTitle: "Stay on Page")
+            alert.addButton(withTitle: "Leave Page")
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+            engine.clearAllDirtyFormStatesForTermination()
         }
 
         let coordinator: AppTerminationCoordinator
@@ -39,13 +154,15 @@ private final class SequoiaAppLifecycleDelegate: NSObject, NSApplicationDelegate
                     }
                     return await engine.prepareForTermination(timeoutSeconds: timeout)
                 },
-                closeOperation: { [weak engine, weak musicController] timeout in
+                closeOperation: { [weak self, weak engine, weak musicController] timeout in
+                    self?.teardownSystemObservers()
                     musicController?.shutdown()
                     guard let engine else {
                         return TerminationFlushReport(outcome: .succeeded)
                     }
+                    engine.stopHibernationScheduler()
                     let report = await engine.closeStorageForTermination(timeoutSeconds: timeout)
-                    if let currentRuntime, case .isolatedProfile = currentRuntime.mode {
+                    if let currentRuntime, currentRuntime.mode.shouldCleanupDirectoryOnTermination {
                         prefs?.removeIsolatedSuite()
                         let dir = currentRuntime.storageDirectoryURL()
                         try? FileManager.default.removeItem(at: dir)
@@ -72,6 +189,7 @@ struct SequoiaBrowserApp: App {
 
     @State private var engine: BrowserEngine
     @State private var musicController: MusicController
+    @State private var powerState = AppPowerState()
     @State private var addressFocusRequestID = UUID()
     @State private var isCommandPalettePresented = false
     @State private var commandPaletteOpensInNewTab = false
@@ -79,6 +197,7 @@ struct SequoiaBrowserApp: App {
     @State private var isDownloadsPresented = false
     @State private var isBookmarksPresented = false
     @State private var isMusicPresented = false
+    @State private var hasProcessedLaunchURLs = false
 
     private let runtime: RuntimeEnvironment
     private let windowState: ShellWindowState
@@ -87,6 +206,15 @@ struct SequoiaBrowserApp: App {
     init() {
         let initInterval = SequoiaLifecycleSignpost.signposter.beginInterval("AppInit")
         let detected = RuntimeEnvironment.detect()
+
+        // A141: Fail closed BEFORE reading any standard database, preferences, or WebKit store
+        // whenever an explicit isolation option or environment variable is malformed or conflicting.
+        if !detected.isRunningTests, let validationError = detected.isolationValidationError {
+            fputs("SequoiaBrowser: Refusing launch due to invalid isolation configuration: \(validationError)\n", stderr)
+            fflush(stderr)
+            Foundation.exit(2)
+        }
+
         self.runtime = detected
         self.windowState = ShellWindowState.initial(for: detected)
 
@@ -120,6 +248,13 @@ struct SequoiaBrowserApp: App {
                 runtime: detected,
                 commandDispatcher: createdEngine
             )
+            createdMusic.setAuthorizedBrowsingIdentity(createdEngine.activeTab.identity)
+            createdEngine.onActiveBrowsingIdentityChanged = { [weak createdMusic] identity in
+                createdMusic?.setAuthorizedBrowsingIdentity(identity)
+            }
+            createdEngine.onPrivateSessionClosed = { [weak createdMusic] sessionID in
+                createdMusic?.clearPrivateWebMedia(forSession: sessionID)
+            }
             createdEngine.onWebMediaSnapshot = { [weak createdMusic] snapshot in
                 createdMusic?.handleWebMediaSnapshot(snapshot)
             }
@@ -147,10 +282,15 @@ struct SequoiaBrowserApp: App {
                 isMusicPresented: $isMusicPresented,
                 addressFocusRequestID: addressFocusRequestID
             )
+            .environment(powerState)
             .onAppear {
                 if !runtime.isRunningTests {
                     SequoiaLifecycleSignpost.signposter.emitEvent("FirstWindowAppear")
                 }
+            }
+            .onOpenURL { incomingURL in
+                guard !runtime.isRunningTests else { return }
+                openValidatedExternalURLString(incomingURL.absoluteString)
             }
             .task {
                 appDelegate.isRunningTests = runtime.isRunningTests
@@ -158,13 +298,27 @@ struct SequoiaBrowserApp: App {
                 appDelegate.preferencesStore = preferencesStore
                 appDelegate.engine = engine
                 appDelegate.musicController = musicController
+                appDelegate.powerState = powerState
                 guard !runtime.isRunningTests else { return }
+                appDelegate.installSystemPowerAndMemoryObserversIfNeeded()
                 let bootInterval = SequoiaLifecycleSignpost.signposter.beginInterval("StorageBootstrap")
                 // Phase 4: Prepare native WKContentRuleList BEFORE first restored page load.
                 await engine.prepareContentBlockerIfNeeded()
                 // A21, A30 & A70: Idempotent one-shot async startup bootstrap & restore
                 // (reopening a closed window never overwrites active live tabs).
                 await engine.bootstrapStorageAndRestoreSession()
+                musicController.setAuthorizedBrowsingIdentity(engine.activeTab.identity)
+                if !hasProcessedLaunchURLs {
+                    hasProcessedLaunchURLs = true
+                    let launchURLs = RuntimeEnvironment.extractLaunchURLStrings(from: ProcessInfo.processInfo.arguments)
+                    for urlString in launchURLs {
+                        openValidatedExternalURLString(urlString)
+                    }
+                }
+                // A98/A121: Start hibernation scheduler only when enabled (idempotent, never double-restarts).
+                if engine.settings.tabHibernationThreshold.isEnabled {
+                    engine.startHibernationScheduler()
+                }
                 SequoiaLifecycleSignpost.signposter.endInterval("StorageBootstrap", bootInterval)
             }
         }
@@ -236,6 +390,22 @@ struct SequoiaBrowserApp: App {
             isCommandPalettePresented = true
         }
     }
+
+    private func openValidatedExternalURLString(_ rawURLString: String) {
+        switch engine.urlResolver.resolve(rawURLString, searchConfig: engine.settings.searchProvider) {
+        case .navigate(let validatedURL):
+            if engine.activeTab.isStartPage {
+                engine.navigate(input: validatedURL.absoluteString)
+            } else {
+                _ = engine.openNewTab(in: engine.activeTab.identity, url: validatedURL, activate: true)
+            }
+        case .rejected(let reason):
+            engine.lastRejectionNotice = reason
+        case .search, .startPage:
+            // Never forward external URL launches to a search engine.
+            engine.lastRejectionNotice = .malformedURL
+        }
+    }
 }
 
 // MARK: - Native Menu Bar & Keyboard Commands (Contract D, preserving ⌘M Minimize & wiring ⇧⌘M Music)
@@ -290,7 +460,7 @@ private struct SequoiaBrowserCommands: Commands {
             Divider()
 
             Button("Close Tab") {
-                engine.closeTab()
+                engine.requestCloseTab()
             }
             .keyboardShortcut("w", modifiers: .command)
 
@@ -331,13 +501,13 @@ private struct SequoiaBrowserCommands: Commands {
 
         CommandMenu("History") {
             Button("Back") {
-                engine.goBack()
+                engine.requestGoBack()
             }
             .keyboardShortcut("[", modifiers: .command)
             .disabled(!engine.activeTab.effectiveCanGoBack)
 
             Button("Forward") {
-                engine.goForward()
+                engine.requestGoForward()
             }
             .keyboardShortcut("]", modifiers: .command)
             .disabled(!engine.activeTab.effectiveCanGoForward)
@@ -345,13 +515,13 @@ private struct SequoiaBrowserCommands: Commands {
             Divider()
 
             Button("Reload Page") {
-                engine.reload()
+                engine.requestReload(hard: false)
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(engine.activeTab.isStartPage)
 
             Button("Reload Page From Origin") {
-                engine.hardReload()
+                engine.requestReload(hard: true)
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(engine.activeTab.isStartPage)

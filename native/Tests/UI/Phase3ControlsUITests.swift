@@ -11,6 +11,7 @@ final class Phase3ControlsUITests: XCTestCase {
         let engines = createdEngines
         createdEngines.removeAll()
         for engine in engines {
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
         try await super.tearDown()
@@ -21,7 +22,11 @@ final class Phase3ControlsUITests: XCTestCase {
         let spaceID = spaces[0].id
         XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(spaceID))
         let tabStore = TabStore(spaces: spaces, activeSpaceID: spaceID)
-        let engine = BrowserEngine(runtime: RuntimeEnvironment.detect(), tabStore: tabStore)
+        let engine = BrowserEngine(
+            runtime: RuntimeEnvironment.detect(),
+            tabStore: tabStore,
+            registry: EphemeralUITestWebViewRegistry()
+        )
         createdEngines.append(engine)
         return engine
     }

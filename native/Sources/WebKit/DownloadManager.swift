@@ -115,12 +115,20 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
         var progressObservers: [NSKeyValueObservation]
     }
 
-    public private(set) var downloads: [DownloadRecord] = []
+    public private(set) var downloads: [DownloadRecord] = [] {
+        didSet {
+            refreshDownloadSummaryFlags()
+        }
+    }
     public var lastActionError: DownloadActionError?
 
-    public var hasActiveDownloads: Bool {
-        downloads.contains(where: { $0.state == .inProgress })
-    }
+    public private(set) var hasActiveDownloads: Bool = false
+    public private(set) var hasAnyDownloads: Bool = false
+
+    internal static let minimumProgressEmitInterval: TimeInterval = 0.25
+
+    @ObservationIgnored
+    private var lastProgressEmitByID: [UUID: (date: Date, fraction: Double?, bytes: Int64)] = [:]
 
     @ObservationIgnored
     public var onPersistenceError: (@MainActor (String) -> Void)?
@@ -720,15 +728,69 @@ public final class DownloadManager: NSObject, WKDownloadDelegate {
 
     // MARK: - Internal Helpers
 
-    private func updateProgress(for id: UUID, receivedBytes: Int64, totalBytes: Int64?) {
+    private func refreshDownloadSummaryFlags() {
+        let nextActive = downloads.contains(where: { $0.state == .inProgress })
+        if hasActiveDownloads != nextActive {
+            hasActiveDownloads = nextActive
+        }
+        let nextAny = !downloads.isEmpty
+        if hasAnyDownloads != nextAny {
+            hasAnyDownloads = nextAny
+        }
+    }
+
+    internal func updateProgress(
+        for id: UUID,
+        receivedBytes: Int64,
+        totalBytes: Int64?,
+        now: Date = Date()
+    ) {
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
-        downloads[index].receivedBytes = max(0, receivedBytes)
+        let safeReceived = max(0, receivedBytes)
+        let effectiveTotal: Int64?
         if let totalBytes, totalBytes > 0 {
-            downloads[index].totalBytes = totalBytes
+            effectiveTotal = totalBytes
+        } else {
+            effectiveTotal = downloads[index].totalBytes
+        }
+
+        let currentFraction: Double? = effectiveTotal.flatMap { total in
+            total > 0 ? min(1.0, max(0.0, Double(safeReceived) / Double(total))) : nil
+        }
+
+        let isBoundary = (safeReceived == 0)
+            || (effectiveTotal.map { safeReceived >= $0 } ?? false)
+            || (lastProgressEmitByID[id] == nil)
+
+        if !isBoundary, let last = lastProgressEmitByID[id] {
+            let elapsed = now.timeIntervalSince(last.date)
+            let fractionDelta: Double = {
+                if let cur = currentFraction, let prev = last.fraction {
+                    return abs(cur - prev)
+                }
+                return 0
+            }()
+            if elapsed < Self.minimumProgressEmitInterval && fractionDelta < 0.01 {
+                return
+            }
+            if safeReceived == last.bytes && effectiveTotal == downloads[index].totalBytes {
+                return
+            }
+        }
+
+        lastProgressEmitByID[id] = (date: now, fraction: currentFraction, bytes: safeReceived)
+        var updated = downloads[index]
+        updated.receivedBytes = safeReceived
+        if let effectiveTotal {
+            updated.totalBytes = effectiveTotal
+        }
+        if updated != downloads[index] {
+            downloads[index] = updated
         }
     }
 
     private func invalidateObservers(for id: UUID) {
+        lastProgressEmitByID.removeValue(forKey: id)
         guard let observers = activeDownloads[id]?.progressObservers else { return }
         for token in observers {
             token.invalidate()

@@ -233,7 +233,7 @@ public struct VerticalSidebarChromeView: View {
                         accessibilityLabelText: "Go back",
                         accessibilityID: "sequoia.sidebar.back"
                     ) {
-                        engine.goBack()
+                        engine.requestGoBack()
                     }
 
                     ChromeIconButton(
@@ -246,7 +246,7 @@ public struct VerticalSidebarChromeView: View {
                         accessibilityLabelText: "Go forward",
                         accessibilityID: "sequoia.sidebar.forward"
                     ) {
-                        engine.goForward()
+                        engine.requestGoForward()
                     }
 
                     if activeTab.isLoading {
@@ -272,7 +272,7 @@ public struct VerticalSidebarChromeView: View {
                             accessibilityLabelText: "Reload page",
                             accessibilityID: "sequoia.sidebar.reload"
                         ) {
-                            engine.reload()
+                            engine.requestReload(hard: false)
                         }
                     }
 
@@ -653,7 +653,9 @@ public struct VerticalSidebarChromeView: View {
                     Text(tab.title)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(
-                            isActive || isHovered ? theme.textPrimary : theme.textSecondary
+                            isActive || isHovered
+                                ? theme.textPrimary
+                                : theme.textSecondary.opacity(tab.isHibernated ? 0.68 : 1.0)
                         )
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -664,8 +666,17 @@ public struct VerticalSidebarChromeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(tab.title)
+            .help(tab.isHibernated ? "\(tab.title) (Sleeping tab)" : tab.title)
+            .accessibilityLabel(tab.isHibernated ? "\(tab.title), Sleeping tab" : tab.title)
             .accessibilityAddTraits(isActive ? [.isSelected] : [])
+
+            if tab.isHibernated && !isHovered {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .help("Sleeping tab — click to wake")
+                    .accessibilityHidden(true)
+            }
 
             if tab.isPlayingAudio {
                 TabAudioIndicatorButton(
@@ -696,7 +707,7 @@ public struct VerticalSidebarChromeView: View {
                     }
 
                     Button {
-                        engine.closeTab(id: tab.id)
+                        engine.requestCloseTab(id: tab.id)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -769,7 +780,7 @@ public struct VerticalSidebarChromeView: View {
         .disabled(!PrivacyBoundary.isSafeForExternalBrowserHandoff(url: tab.url))
         Divider()
         Button("Close Tab") {
-            engine.closeTab(id: tab.id)
+            engine.requestCloseTab(id: tab.id)
         }
     }
 }

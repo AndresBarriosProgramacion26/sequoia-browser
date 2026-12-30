@@ -56,6 +56,13 @@ Port `src/lib/musicPlayer.test.ts` cases for duration, clamping and queue progre
 
 Re-run all prior gates from a clean local build, [site checks](COMPATIBILITY.md) and [benchmarks](PERFORMANCE.md). Test a local upgrade with a disposable populated profile. Keep the prior app and a compatible backup before changing a real profile. Verify offline startup, Finder launch and next-day relaunch. Record the app location and unresolved issues. Let the owner decide when to use it for daily browsing.
 
+### Phase 6.2 verification snapshot (`2026-12-30`)
+
+- **Unfiltered full macOS suite (`./native/Scripts/run-tests.sh`):** **315/315 passed** across **two consecutive runs** (`G21`: `200.81 s`; `G22`: `212.73 s`) on the frozen 87-file manifest (`c674b556...`), with `0` failures, `0` skips, `0` Swift warnings, `0` SQLite vnode warnings, `0` AttributeGraph cycles, and `0` host restarts.
+- **Standalone scripts:** `node native/Scripts/test-media-energy.mjs` (`TEST_MEDIA_ENERGY_ALL_ASSERTIONS=PASS`) and `python3 native/Scripts/validate-content-rules.py --self-test` (`6/6 PASS`, `v1.1.0`, `180` primary + `16` fallback rules).
+- **Signed Release verification:** `A141` fail-closed isolation CLI (`8/8` malformed/conflicting cases exited `2`), `A145` 6-process cross-restart loopback `HttpOnly` cookie / `localStorage` / `IndexedDB` / Space-isolation / logout lifecycle (`PASS`), `G29` direct & LaunchServices launch/quit (`PASS`), and `600 s` qualification soak `R8` (`660` cycles, `264` motion checks, `0` black/frozen frames, `0` leaked WebViews).
+- **Owner-deferred checks (Option 1 finish, `2026-12-30`):** Optional 1-hour Debug soak (`G24`), 1-hour Release soak (`B28`), and 25-minute Release `B02`–`B26` micro-benchmark sweep were skipped per explicit owner instruction; live-site owner verification (YouTube, Google/Gmail/Gemini, Meet hardware, Finder/offline/next-day relaunch) remains owner-operated.
+
 ## Review handoff
 
 For each phase provide a short result table with check, expected behavior, actual behavior and evidence. Include the reuse decision, exact upstream revision, license and notice paths for new imports, alternatives ruled out, remaining custom work, changed files, build and test totals, exact remaining blockers, how to reproduce, and where to launch the app. Share only redacted evidence.

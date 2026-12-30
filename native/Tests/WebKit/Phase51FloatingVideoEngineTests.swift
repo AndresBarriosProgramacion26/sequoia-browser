@@ -6,6 +6,9 @@ import XCTest
 
 @MainActor
 final class Phase51FloatingVideoEngineTests: XCTestCase {
+    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
+
     private var registriesToCleanup: [WebViewRegistry] = []
     private var enginesToShutdown: [BrowserEngine] = []
 
@@ -18,7 +21,10 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
         let registries = registriesToCleanup
         registriesToCleanup.removeAll()
         for registry in registries {
-            await registry.removeAllTrackedPersistentStores()
+            let nonSharedIDs = registry.trackedPersistentStoreIdentifiers.subtracting(Self.sharedDisposableSpaceIDs)
+            for spaceID in nonSharedIDs {
+                await registry.removePersistentStore(forSpace: spaceID)
+            }
         }
         try await super.tearDown()
     }
@@ -39,6 +45,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
 
     private func makePlayingVideoSnapshot(
         for tab: BrowserTab,
+        documentGeneration: Int = 1,
         origin: String = "http://127.0.0.1:1",
         title: String = "Sequoia Demo Video",
         isPlaying: Bool = true,
@@ -57,7 +64,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
         WebMediaSnapshot(
             tabID: tab.id,
             identity: tab.identity,
-            documentGeneration: 1,
+            documentGeneration: documentGeneration,
             origin: origin,
             title: title,
             isPlaying: isPlaying,
@@ -208,7 +215,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testPlayingPrimaryYouTubeVideoAutoFloatsOnTabSwitchAndReturnsCleanly() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let engine = track(
             BrowserEngine(
@@ -275,7 +282,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testIneligibleMediaAndPrivateTabsNeverAutoActivateFloatingVideo() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let engine = track(
             BrowserEngine(
@@ -365,7 +372,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testCloseFloatingVideoPausesSuppressesRePopUntilReturnAndResume() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let engine = track(
             BrowserEngine(
@@ -419,7 +426,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testSourceCloseNavigationSpaceSwitchPrivateSwitchAndSystemPiPDismissImmediately() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let engine = track(
@@ -442,9 +449,12 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
             activate: false
         )
 
+        var generation = 1
         func floatVideo() {
             engine.selectTab(id: videoTab.id)
-            engine.handleValidatedMediaSnapshot(makePlayingVideoSnapshot(for: videoTab))
+            engine.handleValidatedMediaSnapshot(
+                makePlayingVideoSnapshot(for: videoTab, documentGeneration: generation)
+            )
             engine.selectTab(id: otherTab.id)
             XCTAssertEqual(engine.floatingVideoSession?.sourceTabID, videoTab.id)
         }
@@ -464,12 +474,15 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
 
         // 3. Entering system PiP dismisses floating overlay immediately.
         floatVideo()
-        engine.handleValidatedMediaSnapshot(makePlayingVideoSnapshot(for: videoTab, isSystemPiP: true))
+        engine.handleValidatedMediaSnapshot(
+            makePlayingVideoSnapshot(for: videoTab, documentGeneration: generation, isSystemPiP: true)
+        )
         XCTAssertNil(engine.floatingVideoSession)
 
         // 4. Media cleared (e.g. page navigated away from video) dismisses immediately.
         floatVideo()
         engine.handleMediaBridgeCleared(for: videoTab.id)
+        generation += 1
         XCTAssertNil(engine.floatingVideoSession)
 
         // 5. Closing source tab dismisses immediately.
@@ -504,7 +517,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testActiveFloatingVideoSourceTabIsProtectedFromHibernationSweep() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let engine = track(
             BrowserEngine(
@@ -568,7 +581,7 @@ final class Phase51FloatingVideoEngineTests: XCTestCase {
     func testRapidTabSwitchingAndRepeatedFloatCyclesLeaveZeroLeaksOrStaleSessions() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let engine = track(
             BrowserEngine(

@@ -1,5 +1,10 @@
 import SwiftUI
 
+public enum SettingsAuditSection: Sendable, Equatable {
+    case fullScrollable
+    case phase61PrivacyAndPermissions
+}
+
 /// Frosted glass Settings sheet (`440pt` centered modal) housing the flagship "Move Tabs to Top"
 /// feature alongside all visual customization & search settings from Requirements §2.2.
 /// Faithful parity with `BrowserSettingsModal.tsx` and `ui-dark-settings-move-tabs.png`.
@@ -10,6 +15,7 @@ public struct BrowserSettingsSheetView: View {
 
     public let engine: BrowserEngine
     public let isDark: Bool
+    public let auditSection: SettingsAuditSection
     public let onDismiss: () -> Void
 
     @State private var customTemplateDraft: String = ""
@@ -23,10 +29,12 @@ public struct BrowserSettingsSheetView: View {
     public init(
         engine: BrowserEngine,
         isDark: Bool,
+        auditSection: SettingsAuditSection = .fullScrollable,
         onDismiss: @escaping () -> Void
     ) {
         self.engine = engine
         self.isDark = isDark
+        self.auditSection = auditSection
         self.onDismiss = onDismiss
     }
 
@@ -58,49 +66,85 @@ public struct BrowserSettingsSheetView: View {
                     .fill(theme.subtleDivider.color)
                     .frame(height: 1)
 
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 16) {
-                        moveTabsToTopCard
+                if auditSection == .phase61PrivacyAndPermissions {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 20) {
+                            VStack(spacing: 16) {
+                                tabSleepSection
 
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
+                                Rectangle()
+                                    .fill(theme.subtleDivider.color)
+                                    .frame(height: 1)
 
-                        behaviorAndAppearanceSection
+                                mediaPermissionsSection
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
 
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
-
-                        visualSystemSection
-
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
-
-                        searchAndPrivacySection
-
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
-
-                        videoPlaybackSection
-
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
-
-                        spacesManagementSection
-
-                        Rectangle()
-                            .fill(theme.subtleDivider.color)
-                            .frame(height: 1)
-
-                        privacyAndStorageSection
+                            VStack(spacing: 16) {
+                                privacyAndStorageSection
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                        }
+                        .padding(20)
                     }
-                    .padding(20)
+                    .frame(maxHeight: 580)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 16) {
+                            moveTabsToTopCard
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            behaviorAndAppearanceSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            visualSystemSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            searchAndPrivacySection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            videoPlaybackSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            tabSleepSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            mediaPermissionsSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            spacesManagementSection
+
+                            Rectangle()
+                                .fill(theme.subtleDivider.color)
+                                .frame(height: 1)
+
+                            privacyAndStorageSection
+                        }
+                        .padding(20)
+                    }
+                    .frame(maxHeight: 540)
                 }
-                .frame(maxHeight: 540)
 
                 Rectangle()
                     .fill(theme.subtleDivider.color)
@@ -108,7 +152,7 @@ public struct BrowserSettingsSheetView: View {
 
                 footer
             }
-            .frame(maxWidth: 440)
+            .frame(maxWidth: auditSection == .phase61PrivacyAndPermissions ? 880 : 440)
             .background(
                 ZStack {
                     if reduceTransparency {
@@ -151,12 +195,17 @@ public struct BrowserSettingsSheetView: View {
                 let target = pendingClearSpaceTarget
                 pendingClearSpaceTarget = nil
                 Task { @MainActor in
-                    let result = await engine.clearCurrentSpaceData(
+                    let result = await engine.requestClearCurrentSpaceData(
                         spaceID: target?.id,
                         scope: scopeSnapshot
                     )
                     isClearingData = false
-                    lastClearResult = result
+                    if let result {
+                        lastClearResult = result
+                    } else {
+                        // A115: Deferred to BrowserShellView's unsaved-work prompt; dismiss sheet cleanly.
+                        onDismiss()
+                    }
                 }
             }
         } message: {
@@ -178,9 +227,14 @@ public struct BrowserSettingsSheetView: View {
                 isClearingData = true
                 let scopeSnapshot = clearingScope
                 Task { @MainActor in
-                    let result = await engine.clearAllBrowsingData(scope: scopeSnapshot)
+                    let result = await engine.requestClearAllBrowsingData(scope: scopeSnapshot)
                     isClearingData = false
-                    lastClearResult = result
+                    if let result {
+                        lastClearResult = result
+                    } else {
+                        // A115: Deferred to BrowserShellView's unsaved-work prompt; dismiss sheet cleanly.
+                        onDismiss()
+                    }
                 }
             }
         } message: {
@@ -836,6 +890,162 @@ public struct BrowserSettingsSheetView: View {
         .accessibilityIdentifier("sequoia.settings.videoPlaybackSection")
     }
 
+    // MARK: - Tab Sleep / Memory Saver Section (A98)
+
+    private var tabSleepSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Tab Sleep (Memory Saver)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(theme.textPrimary.opacity(0.92))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Sleep inactive tabs after")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textPrimary.opacity(0.9))
+
+                    Spacer(minLength: 4)
+
+                    Picker(
+                        "Tab Sleep Threshold",
+                        selection: Binding(
+                            get: { settings.tabHibernationThreshold },
+                            set: { newThreshold in
+                                engine.updateTabHibernationThreshold(newThreshold)
+                            }
+                        )
+                    ) {
+                        ForEach(TabHibernationThreshold.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 130)
+                    .accessibilityIdentifier("sequoia.settings.tabSleep.picker")
+                }
+
+                Text("Active, pinned, playing media, camera/microphone capture, unsaved form, sign-in, and Private tabs are never put to sleep.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("sequoia.settings.tabSleep.caption")
+            }
+            .padding(10)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.settings.tabSleepSection")
+    }
+
+    // MARK: - Camera & Microphone Permissions Section (A94)
+
+    private var mediaPermissionsSection: some View {
+        let savedPermissions = engine.siteMediaPermissions(inSpace: engine.activeSpaceID)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Camera & Microphone Permissions")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary.opacity(0.92))
+                    Text("\(engine.activeSpace.name) Space")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    engine.resetAllSiteMediaPermissions(inSpace: engine.activeSpaceID)
+                } label: {
+                    Text("Reset All")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(
+                            savedPermissions.isEmpty
+                                ? theme.textMuted
+                                : Color(hex: isDark ? "#F87171" : "#DC2626")
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(radius.innerShape.fill(theme.controlFill.color))
+                        .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(savedPermissions.isEmpty)
+                .opacity(savedPermissions.isEmpty ? 0.45 : 1.0)
+                .accessibilityLabel("Reset all Camera and Microphone permissions for \(engine.activeSpace.name)")
+                .accessibilityIdentifier("sequoia.settings.mediaPermissions.resetAll")
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                if savedPermissions.isEmpty {
+                    Text("No saved site permissions in \(engine.activeSpace.name). Sites always ask before accessing your camera or microphone.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("sequoia.settings.mediaPermissions.empty")
+                } else {
+                    ForEach(savedPermissions) { record in
+                        HStack(spacing: 8) {
+                            Image(systemName: record.resource == .microphone ? "mic.fill" : "video.fill")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(width: 16)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(record.origin)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Text("\(record.resource.displayName) · \(record.decision == .allow ? "Allowed" : "Denied")")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Button {
+                                engine.revokeSiteMediaPermission(
+                                    spaceID: record.spaceID,
+                                    origin: record.origin,
+                                    resource: record.resource
+                                )
+                            } label: {
+                                Text("Revoke")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(radius.innerShape.fill(theme.controlFill.color))
+                                    .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Revoke \(record.resource.displayName) permission for \(record.origin)")
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(radius.innerShape.fill(theme.cardFill.color))
+            .overlay(radius.innerShape.strokeBorder(theme.cardBorder.color, lineWidth: 1))
+
+            Text("Sites always ask by default. Permissions granted in Private Browsing are temporary and never saved.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(theme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sequoia.settings.mediaPermissions.caption")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.settings.mediaPermissionsSection")
+    }
+
     // MARK: - Manage Spaces Section (Accessible in All Layouts)
 
     private var spacesManagementSection: some View {
@@ -855,7 +1065,8 @@ public struct BrowserSettingsSheetView: View {
             SpaceManagementContentView(
                 engine: engine,
                 isDark: isDark,
-                compactEmbedded: true
+                compactEmbedded: true,
+                onDeferredToUnsavedWorkPrompt: onDismiss
             )
             .padding(10)
             .background(radius.innerShape.fill(theme.cardFill.color))
@@ -903,6 +1114,11 @@ public struct BrowserSettingsSheetView: View {
                     title: "Site Protection Exceptions",
                     isOn: $clearingScope.clearSiteExceptions,
                     accessibilityID: "sequoia.settings.scope.siteExceptions"
+                )
+                scopeToggleRow(
+                    title: "Camera & Microphone Permissions",
+                    isOn: $clearingScope.clearSitePermissions,
+                    accessibilityID: "sequoia.settings.scope.sitePermissions"
                 )
                 VStack(alignment: .leading, spacing: 3) {
                     scopeToggleRow(

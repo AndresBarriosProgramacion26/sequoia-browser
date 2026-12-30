@@ -24,6 +24,14 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         var loadCount: Int
     }
 
+    /// Process-scoped cache for persistent Space `WKWebsiteDataStore(forIdentifier:)` instances
+    /// in persistent runtime modes (`.standard`, `.isolatedPersistentProfile`).
+    /// Prevents macOS 15.6 WebKit from tearing down and recreating the same UUID's `NetworkSession`
+    /// mid-process (which drops in-process cookie store reload even after `Cookies.binarycookies` is
+    /// flushed on disk). Never populated for disposable `.isolatedProfile` / `.hostedTest` runs, and
+    /// always cleared before `WKWebsiteDataStore.remove(forIdentifier:)`.
+    private static var sharedPersistentStoresBySpaceID: [UUID: WKWebsiteDataStore] = [:]
+
     private let runtime: RuntimeEnvironment
     private let allowProductionSpaceIdentifiersInTests: Bool
 
@@ -65,7 +73,19 @@ public final class WebViewRegistry: WebViewRegistryManaging {
                     "Disposable profiles and automated tests must never instantiate persistent WKWebsiteDataStore with production Space UUIDs (use BrowserSpace.makeDisposableTestSeeds() or UUID())."
                 )
             }
-            let store = WKWebsiteDataStore(forIdentifier: spaceID)
+            let usesProcessSharedPersistentCache = !runtime.isRunningTests
+                && !runtime.mode.shouldCleanupDirectoryOnTermination
+            let store: WKWebsiteDataStore
+            if usesProcessSharedPersistentCache,
+               let cached = Self.sharedPersistentStoresBySpaceID[spaceID]
+            {
+                store = cached
+            } else {
+                store = WKWebsiteDataStore(forIdentifier: spaceID)
+                if usesProcessSharedPersistentCache {
+                    Self.sharedPersistentStoresBySpaceID[spaceID] = store
+                }
+            }
             persistentStores[spaceID] = store
             createdPersistentStoreIDs.insert(spaceID)
             return store
@@ -99,87 +119,151 @@ public final class WebViewRegistry: WebViewRegistryManaging {
     }
 
     public func makeWebViewConfiguration(for identity: BrowsingIdentity) -> WKWebViewConfiguration {
-        let fresh = WKWebViewConfiguration()
-        fresh.websiteDataStore = dataStore(for: identity)
-        fresh.applicationNameForUserAgent = "SequoiaBrowser/\(runtime.identity.shortVersion)"
-        fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
-        fresh.preferences.isElementFullscreenEnabled = true
-        fresh.preferences.isFraudulentWebsiteWarningEnabled = true
-        fresh.upgradeKnownHostsToHTTPS = true
-        fresh.allowsAirPlayForMediaPlayback = true
-        fresh.defaultWebpagePreferences.allowsContentJavaScript = true
-        return fresh
+        autoreleasepool {
+            let fresh = WKWebViewConfiguration()
+            fresh.websiteDataStore = dataStore(for: identity)
+            fresh.applicationNameForUserAgent = "SequoiaBrowser/\(runtime.identity.shortVersion)"
+            fresh.preferences.javaScriptCanOpenWindowsAutomatically = false
+            fresh.preferences.isElementFullscreenEnabled = true
+            fresh.preferences.isFraudulentWebsiteWarningEnabled = true
+            fresh.upgradeKnownHostsToHTTPS = true
+            fresh.allowsAirPlayForMediaPlayback = true
+            fresh.defaultWebpagePreferences.allowsContentJavaScript = true
+            return fresh
+        }
     }
 
     public func webView(
         for tab: BrowserTab,
         inheritedConfiguration: WKWebViewConfiguration? = nil
     ) -> WKWebView {
-        if let existing = entries[tab.id] {
-            precondition(
-                existing.identity == tab.identity,
-                "A live WKWebView must never move between browsing identities."
+        autoreleasepool {
+            if let existing = entries[tab.id] {
+                precondition(
+                    existing.identity == tab.identity,
+                    "A live WKWebView must never move between browsing identities."
+                )
+                return existing.webView
+            }
+
+            let configuration: WKWebViewConfiguration
+            if let inheritedConfiguration {
+                // Strictly preserve WebKit's popup configuration (opener process & data store).
+                configuration = inheritedConfiguration
+            } else {
+                configuration = makeWebViewConfiguration(for: tab.identity)
+            }
+
+            let webView = WKWebView(frame: .zero, configuration: configuration)
+            webView.allowsBackForwardNavigationGestures = true
+            webView.allowsMagnification = true
+            webView.pageZoom = tab.pageZoom
+
+            entries[tab.id] = Entry(
+                webView: webView,
+                identity: tab.identity,
+                loadCount: 0
             )
-            return existing.webView
+            mediaBridgeCoordinator?.attach(
+                to: webView,
+                tabID: tab.id,
+                allowFixtureHooksOverride: runtime.isRunningTests ? nil : false
+            )
+            return webView
         }
-
-        let configuration: WKWebViewConfiguration
-        if let inheritedConfiguration {
-            // Strictly preserve WebKit's popup configuration (opener process & data store).
-            configuration = inheritedConfiguration
-        } else {
-            configuration = makeWebViewConfiguration(for: tab.identity)
-        }
-
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.allowsBackForwardNavigationGestures = true
-        webView.allowsMagnification = true
-        webView.pageZoom = tab.pageZoom
-
-        entries[tab.id] = Entry(
-            webView: webView,
-            identity: tab.identity,
-            loadCount: 0
-        )
-        mediaBridgeCoordinator?.attach(to: webView, tabID: tab.id)
-        return webView
     }
 
     public func removeWebView(for tabID: UUID) {
-        if let cleanup = cleanupHandlers.removeValue(forKey: tabID) {
-            cleanup()
-        }
+        autoreleasepool {
+            // Capture media activity BEFORE cleanup/detach clears per-tab media state (A119 / A134).
+            let hadMediaActivity = mediaBridgeCoordinator?.hadMediaActivity(for: tabID) ?? false
 
-        guard let entry = entries.removeValue(forKey: tabID) else {
-            return
-        }
+            if let cleanup = cleanupHandlers.removeValue(forKey: tabID) {
+                cleanup()
+            }
 
-        let webView = entry.webView
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        mediaBridgeCoordinator?.detach(from: webView, tabID: tabID)
-        webView.configuration.userContentController.removeScriptMessageHandler(
-            forName: MediaBridgeConfiguration.messageHandlerName,
-            contentWorld: MediaBridgeCoordinator.contentWorld
-        )
-        webView.configuration.userContentController.removeAllScriptMessageHandlers()
-        webView.configuration.userContentController.removeAllUserScripts()
-        webView.configuration.userContentController.removeAllContentRuleLists()
+            guard let entry = entries.removeValue(forKey: tabID) else {
+                return
+            }
 
-        if let window = webView.window,
-           let responder = window.firstResponder as? NSView,
-           responder === webView || responder.isDescendant(of: webView)
-        {
-            window.makeFirstResponder(nil)
-        }
+            let webView = entry.webView
+            // A119 + A134: Only dispatch async media/capture teardown IPCs when the tab actually had active
+            // media, fullscreen/PiP, or camera/microphone capture — never queue unnecessary WebContent IPC
+            // on plain pages during tab close.
+            if webView.fullscreenState != .notInFullscreen || hadMediaActivity {
+                webView.pauseAllMediaPlayback(completionHandler: nil)
+                webView.closeAllMediaPresentations(completionHandler: nil)
+            }
+            if webView.cameraCaptureState != .none {
+                webView.setCameraCaptureState(.none)
+            }
+            if webView.microphoneCaptureState != .none {
+                webView.setMicrophoneCaptureState(.none)
+            }
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            mediaBridgeCoordinator?.detach(from: webView, tabID: tabID)
+            webView.configuration.userContentController.removeScriptMessageHandler(
+                forName: MediaBridgeConfiguration.messageHandlerName,
+                contentWorld: MediaBridgeCoordinator.contentWorld
+            )
+            webView.configuration.userContentController.removeAllScriptMessageHandlers()
+            webView.configuration.userContentController.removeAllUserScripts()
+            webView.configuration.userContentController.removeAllContentRuleLists()
 
-        if let container = webView.superview as? WebViewContainerView {
-            container.detachIfCurrentlyHosting(webView)
-        } else {
-            webView.removeFromSuperview()
+            // A138: Scrub window responder references even for inactive tabs whose `webView.window` is already `nil`,
+            // cancel any pending layer animations, and remove tracking areas before final detachment.
+            let hostWindow = webView.window
+            let hostSuperview = webView.superview
+            let windowsToScrub: [NSWindow] = hostWindow.map { [$0] } ?? NSApp.windows
+            for window in windowsToScrub {
+                if let responder = window.firstResponder as? NSView,
+                   responder === webView || responder.isDescendant(of: webView)
+                {
+                    window.makeFirstResponder(nil)
+                }
+                if let initial = window.initialFirstResponder,
+                   initial === webView || initial.isDescendant(of: webView)
+                {
+                    window.initialFirstResponder = nil
+                }
+            }
+            if let previous = webView.previousKeyView, previous.nextKeyView === webView {
+                previous.nextKeyView = webView.nextKeyView
+            }
+            webView.nextKeyView = nil
+            for trackingArea in webView.trackingAreas {
+                webView.removeTrackingArea(trackingArea)
+            }
+
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                context.allowsImplicitAnimation = false
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                defer { CATransaction.commit() }
+                Self.removeLayerAnimationsRecursively(from: webView.layer)
+                if let container = hostSuperview as? WebViewContainerView {
+                    container.detachIfCurrentlyHosting(webView)
+                } else if let stage = hostSuperview as? WebViewStageNSView {
+                    stage.detachDestroyedWebView(webView)
+                } else {
+                    webView.removeFromSuperview()
+                }
+            }
+            CATransaction.flush()
         }
-        CATransaction.flush()
+    }
+
+    private static func removeLayerAnimationsRecursively(from layer: CALayer?) {
+        guard let layer else { return }
+        layer.removeAllAnimations()
+        if let sublayers = layer.sublayers {
+            for sublayer in sublayers {
+                removeLayerAnimationsRecursively(from: sublayer)
+            }
+        }
     }
 
     public func destroyPrivateSession(_ sessionID: UUID) async {
@@ -195,6 +279,21 @@ public final class WebViewRegistry: WebViewRegistryManaging {
                 ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                 modifiedSince: .distantPast
             )
+        }
+    }
+
+    /// A124: Synchronizes WebKit's NetworkProcess cookie jar and persistent website data stores to disk
+    /// before WebViews tear down during clean termination so persistent cookies (including HttpOnly)
+    /// are flushed to `Cookies.binarycookies` and survive real app relaunches reliably.
+    public func flushPersistentStoresForTermination() async {
+        let stores = Array(persistentStores.values)
+        for store in stores {
+            // Re-applying the current cookie accept policy via public WKHTTPCookieStore API
+            // triggers CFHTTPCookieStorage to flush Cookies.binarycookies to disk immediately on macOS 15+.
+            let currentPolicy = await store.httpCookieStore.cookiePolicy
+            await store.httpCookieStore.setCookiePolicy(currentPolicy)
+            _ = await store.httpCookieStore.allCookies()
+            _ = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
         }
     }
 
@@ -238,7 +337,13 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         }
 
         if let store = persistentStores.removeValue(forKey: spaceID) {
+            Self.sharedPersistentStoresBySpaceID.removeValue(forKey: spaceID)
             await store.removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast
+            )
+        } else if let cached = Self.sharedPersistentStoresBySpaceID.removeValue(forKey: spaceID) {
+            await cached.removeData(
                 ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                 modifiedSince: .distantPast
             )
@@ -268,6 +373,7 @@ public final class WebViewRegistry: WebViewRegistryManaging {
         }
 
         for spaceID in removableIDs {
+            Self.sharedPersistentStoresBySpaceID.removeValue(forKey: spaceID)
             if let store = persistentStores.removeValue(forKey: spaceID) {
                 await store.removeData(
                     ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),

@@ -18,6 +18,7 @@ public enum FloatingVideoAccessibilityID {
     public static let scrubber = "sequoia.floatingVideo.scrubber"
     public static let liveBadge = "sequoia.floatingVideo.liveBadge"
     public static let resizeHandle = "sequoia.floatingVideo.resizeHandle"
+    public static let interactMode = "sequoia.floatingVideo.interactMode"
 }
 
 // MARK: - Pure Testable Floating Video Control Descriptor
@@ -37,36 +38,75 @@ public struct FloatingVideoControlDescriptor: Sendable, Equatable {
     public let muteSymbol: String
 
     public static func resolve(session: FloatingVideoSession) -> FloatingVideoControlDescriptor {
-        let trimmedTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        resolve(
+            title: session.title,
+            isPlaying: session.isPlaying,
+            isMuted: session.isMuted,
+            volume: session.volume,
+            currentTime: session.currentTime,
+            duration: session.duration,
+            isLive: session.isLive,
+            canControl: session.canControl
+        )
+    }
+
+    @MainActor
+    public static func resolve(playbackState: FloatingVideoPlaybackState) -> FloatingVideoControlDescriptor {
+        resolve(
+            title: playbackState.title,
+            isPlaying: playbackState.isPlaying,
+            isMuted: playbackState.isMuted,
+            volume: playbackState.volume,
+            currentTime: playbackState.currentTime,
+            duration: playbackState.duration,
+            isLive: playbackState.isLive,
+            canControl: playbackState.canControl
+        )
+    }
+
+    private static func resolve(
+        title rawTitle: String,
+        isPlaying: Bool,
+        isMuted: Bool,
+        volume: Double,
+        currentTime: Double,
+        duration: Double?,
+        isLive: Bool,
+        canControl: Bool
+    ) -> FloatingVideoControlDescriptor {
+        let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedTitle.isEmpty ? "Playing Video" : trimmedTitle
-        let canSeek = session.canSeek
-        let duration = session.duration ?? 0
+        let canSeek: Bool = {
+            guard canControl, !isLive, let duration else { return false }
+            return duration.isFinite && duration > 0
+        }()
+        let resolvedDuration = duration ?? 0
         let fraction: Double
-        if canSeek, duration > 0 {
-            let clamped = MusicTimeFormatter.clampProgress(session.currentTime, duration: duration)
-            fraction = max(0, min(1, clamped / duration))
+        if canSeek, resolvedDuration > 0 {
+            let clamped = MusicTimeFormatter.clampProgress(currentTime, duration: resolvedDuration)
+            fraction = max(0, min(1, clamped / resolvedDuration))
         } else {
             fraction = 0
         }
 
-        let effectiveMuted = session.isMuted || session.volume <= 0.001
+        let effectiveMuted = isMuted || volume <= 0.001
 
         return FloatingVideoControlDescriptor(
             title: title,
-            isPlaying: session.isPlaying,
+            isPlaying: isPlaying,
             isMuted: effectiveMuted,
-            isLive: session.isLive,
+            isLive: isLive,
             canSeek: canSeek,
-            showsLiveBadge: session.isLive,
+            showsLiveBadge: isLive,
             showsScrubber: canSeek,
-            elapsedLabel: MusicTimeFormatter.formatDuration(session.currentTime),
+            elapsedLabel: MusicTimeFormatter.formatDuration(currentTime),
             remainingLabel: MusicTimeFormatter.formatRemaining(
-                current: session.currentTime,
-                duration: session.duration,
-                isLive: session.isLive
+                current: currentTime,
+                duration: duration,
+                isLive: isLive
             ),
             progressFraction: fraction,
-            playPauseSymbol: session.isPlaying ? "pause.fill" : "play.fill",
+            playPauseSymbol: isPlaying ? "pause.fill" : "play.fill",
             muteSymbol: effectiveMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
         )
     }
@@ -99,14 +139,24 @@ public struct FloatingVideoOverlayView: View {
         }
     }
 
+    @MainActor
+    private final class WeakOverlayWebViewBox {
+        weak var value: WKWebView?
+        init(_ value: WKWebView?) {
+            self.value = value
+        }
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let engine: BrowserEngine
     public let session: FloatingVideoSession
-    public let webView: WKWebView
+    private let webViewBox: WeakOverlayWebViewBox
+    public var webView: WKWebView? { webViewBox.value }
     public let isDark: Bool
+    public let onFrameChange: ((CGRect?) -> Void)?
 
     @State private var localCorner: FloatingVideoCorner
     @State private var localWidthPt: Double
@@ -118,8 +168,6 @@ public struct FloatingVideoOverlayView: View {
     @State private var isHovered = false
     @State private var isInteractingWithControls = false
     @State private var controlsVisible: Bool
-    @State private var scrubPreviewFraction: Double?
-    @State private var volumeDraft: Double?
     @State private var autoHideTask: Task<Void, Never>?
 
     @FocusState private var isControlsFocused: Bool
@@ -127,14 +175,16 @@ public struct FloatingVideoOverlayView: View {
     public init(
         engine: BrowserEngine,
         session: FloatingVideoSession,
-        webView: WKWebView,
+        webView: WKWebView? = nil,
         isDark: Bool,
-        initialControlsVisible: Bool = false
+        initialControlsVisible: Bool = false,
+        onFrameChange: ((CGRect?) -> Void)? = nil
     ) {
         self.engine = engine
         self.session = session
-        self.webView = webView
+        self.webViewBox = WeakOverlayWebViewBox(webView)
         self.isDark = isDark
+        self.onFrameChange = onFrameChange
         let videoSettings = engine.settings.floatingVideo
         let initialCorner = videoSettings.rememberSizeAndPosition
             ? videoSettings.preferredCorner
@@ -147,6 +197,10 @@ public struct FloatingVideoOverlayView: View {
         self._controlsVisible = State(initialValue: initialControlsVisible)
     }
 
+    private var isPageInteractionMode: Bool {
+        engine.floatingInteractionMode == .pageControls
+    }
+
     private var isHighContrast: Bool {
         colorSchemeContrast == .increased
     }
@@ -157,12 +211,14 @@ public struct FloatingVideoOverlayView: View {
     private var palette: SequoiaPaletteTokens { settings.paletteID.tokens }
     private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
     private var accentColor: Color { palette.accent(isDark: isDark) }
-    private var descriptor: FloatingVideoControlDescriptor {
-        FloatingVideoControlDescriptor.resolve(session: session)
+
+    private var staticAccessibilityTitle: String {
+        let trimmed = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Playing Video" : trimmed
     }
 
     private var playerCornerRadius: CGFloat {
-        max(radius.outerCGFloat + 2, 12)
+        radius.floatingOverlayCornerRadius
     }
 
     private var isDragging: Bool {
@@ -187,18 +243,19 @@ public struct FloatingVideoOverlayView: View {
         }
     }
 
-    /// Reserves 26pt of clearance on the exact corner occupied by the inner resize grip so it never
-    /// overlaps the title pill, Close button, Seek Back button, or Volume/Mute controls (A91).
+    /// Reserves `SequoiaOverlayMetrics.floatingResizeGripClearance` (26pt) on the exact corner occupied by the inner
+    /// resize grip so it never overlaps the title pill, Close button, Seek Back button, or Volume/Mute controls (A91).
     public static func controlBarClearance(for corner: FloatingVideoCorner) -> FloatingControlClearance {
+        let inset = SequoiaOverlayMetrics.floatingResizeGripClearance
         switch corner {
         case .bottomRight:
-            return FloatingControlClearance(topLeading: 26, topTrailing: 0, bottomLeading: 0, bottomTrailing: 0)
+            return FloatingControlClearance(topLeading: inset, topTrailing: 0, bottomLeading: 0, bottomTrailing: 0)
         case .bottomLeft:
-            return FloatingControlClearance(topLeading: 0, topTrailing: 26, bottomLeading: 0, bottomTrailing: 0)
+            return FloatingControlClearance(topLeading: 0, topTrailing: inset, bottomLeading: 0, bottomTrailing: 0)
         case .topRight:
-            return FloatingControlClearance(topLeading: 0, topTrailing: 0, bottomLeading: 26, bottomTrailing: 0)
+            return FloatingControlClearance(topLeading: 0, topTrailing: 0, bottomLeading: inset, bottomTrailing: 0)
         case .topLeft:
-            return FloatingControlClearance(topLeading: 0, topTrailing: 0, bottomLeading: 0, bottomTrailing: 26)
+            return FloatingControlClearance(topLeading: 0, topTrailing: 0, bottomLeading: 0, bottomTrailing: inset)
         }
     }
 
@@ -239,21 +296,28 @@ public struct FloatingVideoOverlayView: View {
                 Color.clear
                     .allowsHitTesting(false)
 
-                playerContainer(
-                    playerSize: playerSize,
-                    viewportSize: viewportSize,
-                    dockedOrigin: dockedOrigin
-                )
-                .frame(width: playerSize.width, height: playerSize.height)
-                .offset(x: currentOrigin.x, y: currentOrigin.y)
-                .animation(
-                    (isDragging || isResizing) ? nil : SequoiaMotion.snappy(reduceMotion: reduceMotion),
-                    value: localCorner
-                )
-                .animation(
-                    isResizing ? nil : SequoiaMotion.snappy(reduceMotion: reduceMotion),
-                    value: playerSize
-                )
+                if isPageInteractionMode {
+                    pageInteractionChrome(
+                        playerSize: playerSize,
+                        origin: currentOrigin
+                    )
+                } else {
+                    playerContainer(
+                        playerSize: playerSize,
+                        viewportSize: viewportSize,
+                        dockedOrigin: dockedOrigin
+                    )
+                    .frame(width: playerSize.width, height: playerSize.height)
+                    .offset(x: currentOrigin.x, y: currentOrigin.y)
+                    .animation(
+                        (isDragging || isResizing) ? nil : SequoiaMotion.snappy(reduceMotion: reduceMotion),
+                        value: localCorner
+                    )
+                    .animation(
+                        isResizing ? nil : SequoiaMotion.snappy(reduceMotion: reduceMotion),
+                        value: playerSize
+                    )
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -270,10 +334,95 @@ public struct FloatingVideoOverlayView: View {
         .onDisappear {
             autoHideTask?.cancel()
             autoHideTask = nil
+            onFrameChange?(nil)
         }
     }
 
-    // MARK: - Player Container
+    // MARK: - Direct Page Interaction Mode Chrome (A97)
+
+    private func pageInteractionChrome(
+        playerSize: CGSize,
+        origin: CGPoint
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: playerCornerRadius, style: .continuous)
+        let placePillAbove = origin.y >= 38
+        let pillY: CGFloat = placePillAbove ? (origin.y - 32) : (origin.y + playerSize.height + 6)
+
+        return ZStack(alignment: .topLeading) {
+            // Non-blocking accent frame around the live interactive WebView in WebViewStageView
+            shape
+                .strokeBorder(
+                    accentColor.opacity(isHighContrast ? 0.95 : 0.78),
+                    lineWidth: isHighContrast ? 2.0 : 1.5
+                )
+                .frame(width: playerSize.width, height: playerSize.height)
+                .offset(x: origin.x, y: origin.y)
+                .allowsHitTesting(false)
+
+            // Slim non-blocking Done + Return to Tab pill positioned cleanly outside the video surface
+            HStack(spacing: 6) {
+                Button {
+                    engine.toggleFloatingInteractionMode()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Done")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.accentForeground(isDark: isDark))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule(style: .continuous).fill(accentColor))
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Exit Video Interaction Mode")
+                .accessibilityLabel("Done interacting with video")
+                .accessibilityIdentifier(FloatingVideoAccessibilityID.interactMode)
+
+                Button {
+                    engine.returnToFloatingVideoSourceTab()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Return to Tab")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.95))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(controlPillBackground)
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Return to Tab")
+                .accessibilityLabel("Return to source tab")
+                .accessibilityIdentifier(FloatingVideoAccessibilityID.returnToTab)
+            }
+            .padding(3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity((reduceTransparency || isHighContrast) ? 0.88 : 0.62))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                Color.white.opacity(isHighContrast ? 0.55 : 0.16),
+                                lineWidth: 1
+                            )
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 10, y: 4)
+            .frame(width: playerSize.width, alignment: .trailing)
+            .offset(x: origin.x, y: max(6, pillY))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Floating Video Direct Interaction Mode, \(staticAccessibilityTitle)")
+        .accessibilityIdentifier(FloatingVideoAccessibilityID.container)
+    }
+
+    // MARK: - Player Container (Pure Chrome Overlay — Live WebView Lives in WebViewStageView)
 
     private func playerContainer(
         playerSize: CGSize,
@@ -284,14 +433,7 @@ public struct FloatingVideoOverlayView: View {
         let resizeAlignment = Self.resizeHandleAlignment(for: localCorner)
 
         return ZStack {
-            // Opaque video surface backdrop (zero stacked vibrancy behind live video)
-            Color.black
-
-            // Live WebView presented with zero focus theft
-            WebViewHostView(webView: webView, preserveFocusOnAttach: false)
-                .allowsHitTesting(false)
-
-            // Interactive drag & double-click surface
+            // Transparent interactive drag & double-click surface directly over the live WKWebView in WebViewStageView
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(
@@ -311,22 +453,30 @@ public struct FloatingVideoOverlayView: View {
                     revealControlsTemporarily()
                 }
 
-            // Frosted hover/focus controls overlay
-            controlsOverlay(playerSize: playerSize)
-                .opacity(shouldShowControls ? 1 : 0)
-                .allowsHitTesting(shouldShowControls)
-                .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: shouldShowControls)
+            // A127 Hotspot #3: Mount volatile controls HUD ONLY when visible so hidden watching incurs zero 1 Hz re-evals.
+            if shouldShowControls {
+                FloatingVideoControlsHUDView(
+                    engine: engine,
+                    fallbackSession: session,
+                    playerSize: playerSize,
+                    localCorner: localCorner,
+                    isDark: isDark,
+                    isInteractingWithControls: $isInteractingWithControls,
+                    onUserActivity: {
+                        revealControlsTemporarily()
+                    }
+                )
+            }
 
             // Subtle aspect-preserving inner-corner resize grip
-            resizeGripView(
-                corner: localCorner,
-                playerSize: playerSize,
-                viewportSize: viewportSize
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: resizeAlignment)
-            .opacity(shouldShowControls ? 1 : 0)
-            .allowsHitTesting(shouldShowControls)
-            .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: shouldShowControls)
+            if shouldShowControls {
+                resizeGripView(
+                    corner: localCorner,
+                    playerSize: playerSize,
+                    viewportSize: viewportSize
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: resizeAlignment)
+            }
         }
         .clipShape(shape)
         .overlay(
@@ -335,14 +485,15 @@ public struct FloatingVideoOverlayView: View {
                     ? accentColor.opacity(isHighContrast ? 0.95 : 0.78)
                     : (isHighContrast
                         ? (isDark ? Color.white.opacity(0.62) : Color.black.opacity(0.55))
-                        : (isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.18))),
+                        : (isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.20))),
                 lineWidth: (isHighContrast || isControlsFocused) ? 1.5 : 1
             )
+            .allowsHitTesting(false)
         )
         .shadow(
-            color: Color.black.opacity(isDark ? 0.56 : 0.28),
-            radius: 22,
-            y: 10
+            color: Color.black.opacity(isDark ? 0.48 : 0.24),
+            radius: 18,
+            y: 8
         )
         .onHover { hovering in
             isHovered = hovering
@@ -371,303 +522,8 @@ public struct FloatingVideoOverlayView: View {
             return .handled
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Floating Video Player, \(descriptor.title)")
+        .accessibilityLabel("Floating Video Player, \(staticAccessibilityTitle)")
         .accessibilityIdentifier(FloatingVideoAccessibilityID.container)
-    }
-
-    // MARK: - Controls Overlay
-
-    private func controlsOverlay(playerSize: CGSize) -> some View {
-        let isCompactWidth = playerSize.width < 265
-        let clearance = Self.controlBarClearance(for: localCorner)
-
-        return VStack(spacing: 0) {
-            // Top bar: optional title pill + Return / PiP / Fullscreen / Close
-            HStack(spacing: 4) {
-                if !isCompactWidth {
-                    Text(descriptor.title)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(isHighContrast ? 1.0 : 0.92))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(controlPillBackground)
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 3) {
-                    floatingControlButton(
-                        systemName: "arrow.up.left.and.arrow.down.right",
-                        size: 26,
-                        iconSize: 10.5,
-                        helpText: "Return to Tab",
-                        accessibilityLabel: "Return to source tab",
-                        accessibilityID: FloatingVideoAccessibilityID.returnToTab
-                    ) {
-                        engine.returnToFloatingVideoSourceTab()
-                    }
-
-                    floatingControlButton(
-                        systemName: "pip.enter",
-                        size: 26,
-                        iconSize: 10.5,
-                        helpText: "System Picture in Picture",
-                        accessibilityLabel: "Enter System Picture in Picture",
-                        accessibilityID: FloatingVideoAccessibilityID.systemPiP
-                    ) {
-                        engine.requestFloatingVideoSystemPiP()
-                    }
-
-                    floatingControlButton(
-                        systemName: "arrow.down.left.and.arrow.up.right",
-                        size: 26,
-                        iconSize: 10.5,
-                        helpText: "Fullscreen",
-                        accessibilityLabel: "Enter Fullscreen",
-                        accessibilityID: FloatingVideoAccessibilityID.fullscreen
-                    ) {
-                        engine.requestFloatingVideoFullscreen()
-                    }
-
-                    floatingControlButton(
-                        systemName: "xmark",
-                        size: 26,
-                        iconSize: 10.5,
-                        helpText: "Close Floating Video",
-                        accessibilityLabel: "Close Floating Video",
-                        accessibilityID: FloatingVideoAccessibilityID.close
-                    ) {
-                        engine.closeFloatingVideoPlayer()
-                    }
-                }
-            }
-            .padding(.leading, 8 + clearance.topLeading)
-            .padding(.trailing, 8 + clearance.topTrailing)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background(
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity((reduceTransparency || isHighContrast) ? 0.86 : 0.62),
-                        Color.black.opacity(0.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-
-            Spacer(minLength: 0)
-
-            // Bottom bar: Live pill or Scrubber + Transport & Volume
-            VStack(spacing: 6) {
-                if descriptor.showsLiveBadge {
-                    HStack {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(Color(hex: "#EF4444"))
-                                .frame(width: 6, height: 6)
-                            Text("LIVE")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Color.white)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(controlPillBackground)
-                        .accessibilityLabel("Live broadcast")
-                        .accessibilityIdentifier(FloatingVideoAccessibilityID.liveBadge)
-
-                        Spacer(minLength: 0)
-                    }
-                } else if descriptor.showsScrubber {
-                    VStack(spacing: 3) {
-                        scrubberBar
-
-                        HStack {
-                            Text(descriptor.elapsedLabel)
-                            Spacer(minLength: 0)
-                            Text(descriptor.remainingLabel)
-                        }
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.82))
-                    }
-                }
-
-                // Transport + Volume Row
-                HStack(spacing: 4) {
-                    floatingControlButton(
-                        systemName: "gobackward.10",
-                        size: 26,
-                        iconSize: 11,
-                        isDisabled: !descriptor.canSeek,
-                        helpText: "Seek Back 10 Seconds",
-                        accessibilityLabel: "Seek back 10 seconds",
-                        accessibilityID: FloatingVideoAccessibilityID.seekBack
-                    ) {
-                        engine.seekFloatingVideo(by: -10)
-                    }
-
-                    floatingControlButton(
-                        systemName: descriptor.playPauseSymbol,
-                        size: 28,
-                        iconSize: 12,
-                        isProminent: true,
-                        helpText: descriptor.isPlaying ? "Pause" : "Play",
-                        accessibilityLabel: descriptor.isPlaying ? "Pause video" : "Play video",
-                        accessibilityID: FloatingVideoAccessibilityID.playPause
-                    ) {
-                        engine.toggleFloatingVideoPlayPause()
-                    }
-
-                    floatingControlButton(
-                        systemName: "goforward.10",
-                        size: 26,
-                        iconSize: 11,
-                        isDisabled: !descriptor.canSeek,
-                        helpText: "Seek Forward 10 Seconds",
-                        accessibilityLabel: "Seek forward 10 seconds",
-                        accessibilityID: FloatingVideoAccessibilityID.seekForward
-                    ) {
-                        engine.seekFloatingVideo(by: 10)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    floatingControlButton(
-                        systemName: descriptor.muteSymbol,
-                        size: 26,
-                        iconSize: 11,
-                        helpText: descriptor.isMuted ? "Unmute" : "Mute",
-                        accessibilityLabel: descriptor.isMuted ? "Unmute video" : "Mute video",
-                        accessibilityID: FloatingVideoAccessibilityID.mute
-                    ) {
-                        engine.toggleFloatingVideoMute()
-                    }
-
-                    if !isCompactWidth {
-                        compactVolumeSlider
-                    }
-                }
-                .padding(.leading, clearance.bottomLeading)
-                .padding(.trailing, clearance.bottomTrailing)
-            }
-            .padding(.horizontal, 9)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
-            .background(
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.0),
-                        Color.black.opacity((reduceTransparency || isHighContrast) ? 0.90 : 0.72),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-        }
-    }
-
-    // MARK: - Scrubber & Volume Controls
-
-    private var scrubberBar: some View {
-        let fraction = scrubPreviewFraction ?? descriptor.progressFraction
-
-        return GeometryReader { geo in
-            let trackWidth = max(1, geo.size.width)
-            let filledWidth = trackWidth * max(0, min(1, fraction))
-
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.26))
-                    .frame(height: 3.5)
-
-                Capsule(style: .continuous)
-                    .fill(accentColor)
-                    .frame(width: filledWidth, height: 3.5)
-
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 9, height: 9)
-                    .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
-                    .offset(x: max(0, min(trackWidth - 9, filledWidth - 4.5)))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        isInteractingWithControls = true
-                        revealControlsTemporarily()
-                        let nextFraction = max(0, min(1, Double(value.location.x / trackWidth)))
-                        scrubPreviewFraction = nextFraction
-                    }
-                    .onEnded { value in
-                        let finalFraction = max(0, min(1, Double(value.location.x / trackWidth)))
-                        scrubPreviewFraction = nil
-                        isInteractingWithControls = false
-                        if let duration = session.duration, duration.isFinite, duration > 0 {
-                            engine.seekFloatingVideo(to: duration * finalFraction)
-                        }
-                        revealControlsTemporarily()
-                    }
-            )
-        }
-        .frame(height: 14)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Playback position")
-        .accessibilityValue("\(descriptor.elapsedLabel) of \(MusicTimeFormatter.formatOptionalDuration(session.duration, isLive: session.isLive))")
-        .accessibilityIdentifier(FloatingVideoAccessibilityID.scrubber)
-    }
-
-    private var compactVolumeSlider: some View {
-        let currentVolume = volumeDraft ?? (descriptor.isMuted ? 0 : session.volume)
-
-        return GeometryReader { geo in
-            let trackWidth = max(1, geo.size.width)
-            let clamped = max(0, min(1, currentVolume))
-            let filledWidth = trackWidth * clamped
-
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.24))
-                    .frame(height: 3)
-
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.92))
-                    .frame(width: filledWidth, height: 3)
-
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 8, height: 8)
-                    .offset(x: max(0, min(trackWidth - 8, filledWidth - 4)))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        isInteractingWithControls = true
-                        revealControlsTemporarily()
-                        let next = max(0, min(1, Double(value.location.x / trackWidth)))
-                        volumeDraft = next
-                        engine.setFloatingVideoVolume(next)
-                    }
-                    .onEnded { value in
-                        let next = max(0, min(1, Double(value.location.x / trackWidth)))
-                        volumeDraft = nil
-                        isInteractingWithControls = false
-                        engine.setFloatingVideoVolume(next)
-                        revealControlsTemporarily()
-                    }
-            )
-        }
-        .frame(width: 54, height: 18)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Video volume")
-        .accessibilityValue("\(Int(round(max(0, min(1, currentVolume)) * 100))) percent")
-        .accessibilityIdentifier(FloatingVideoAccessibilityID.volume)
     }
 
     // MARK: - Subtle Aspect-Preserving Resize Handle
@@ -718,6 +574,17 @@ public struct FloatingVideoOverlayView: View {
                             min(maxViewportWidth, startW + delta)
                         )
                         resizePreviewWidth = clamped
+                        let previewSize = FloatingVideoGeometry.resolvedSize(
+                            preferredWidth: clamped,
+                            aspectRatio: session.aspectRatio,
+                            viewportSize: viewportSize
+                        )
+                        let previewOrigin = FloatingVideoGeometry.origin(
+                            for: corner,
+                            playerSize: previewSize,
+                            viewportSize: viewportSize
+                        )
+                        onFrameChange?(CGRect(origin: previewOrigin, size: previewSize))
                     }
                     .onEnded { _ in
                         let finalWidth = FloatingVideoSettings.clampedPreferredWidth(
@@ -728,6 +595,19 @@ public struct FloatingVideoOverlayView: View {
                         resizePreviewWidth = nil
                         if videoSettings.rememberSizeAndPosition {
                             engine.updateFloatingVideoSettings { $0.preferredWidthPt = finalWidth }
+                            onFrameChange?(nil)
+                        } else {
+                            let finalSize = FloatingVideoGeometry.resolvedSize(
+                                preferredWidth: finalWidth,
+                                aspectRatio: session.aspectRatio,
+                                viewportSize: viewportSize
+                            )
+                            let finalOrigin = FloatingVideoGeometry.origin(
+                                for: corner,
+                                playerSize: finalSize,
+                                viewportSize: viewportSize
+                            )
+                            onFrameChange?(CGRect(origin: finalOrigin, size: finalSize))
                         }
                         revealControlsTemporarily()
                     }
@@ -750,6 +630,16 @@ public struct FloatingVideoOverlayView: View {
                     dragStartOrigin = dockedOrigin
                 }
                 dragTranslation = value.translation
+                let start = dragStartOrigin ?? dockedOrigin
+                let liveOrigin = FloatingVideoGeometry.clampedOrigin(
+                    CGPoint(
+                        x: start.x + value.translation.width,
+                        y: start.y + value.translation.height
+                    ),
+                    playerSize: playerSize,
+                    viewportSize: viewportSize
+                )
+                onFrameChange?(CGRect(origin: liveOrigin, size: playerSize))
                 revealControlsTemporarily()
             }
             .onEnded { value in
@@ -772,12 +662,402 @@ public struct FloatingVideoOverlayView: View {
                 localCorner = snappedCorner
                 if videoSettings.rememberSizeAndPosition {
                     engine.updateFloatingVideoSettings { $0.preferredCorner = snappedCorner }
+                    onFrameChange?(nil)
+                } else {
+                    let snappedOrigin = FloatingVideoGeometry.origin(
+                        for: snappedCorner,
+                        playerSize: playerSize,
+                        viewportSize: viewportSize
+                    )
+                    onFrameChange?(CGRect(origin: snappedOrigin, size: playerSize))
                 }
                 revealControlsTemporarily()
             }
     }
 
     // MARK: - Helpers & Button Styling
+
+    private var controlPillBackground: some View {
+        Capsule(style: .continuous)
+            .fill(
+                (reduceTransparency || isHighContrast)
+                    ? Color.black.opacity(0.88)
+                    : Color.black.opacity(0.46)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        Color.white.opacity(isHighContrast ? 0.55 : 0.14),
+                        lineWidth: isHighContrast ? 1.25 : 0.75
+                    )
+            )
+    }
+
+    private func revealControlsTemporarily() {
+        controlsVisible = true
+        autoHideTask?.cancel()
+        autoHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            if !isInteractingWithControls && !isDragging && !isResizing && !isControlsFocused {
+                controlsVisible = false
+            }
+        }
+    }
+}
+
+// MARK: - Isolated Volatile Playback Controls HUD (A127 Hotspot #3)
+
+/// Dedicated child view observing `engine.floatingVideoPlaybackState` ONLY while floating controls are visible.
+/// Falls back cleanly to static `fallbackSession` fields when rendered in standalone preview/test contexts where
+/// `engine.floatingVideoPresentation?.sourceTabID != fallbackSession.sourceTabID`.
+@MainActor
+private struct FloatingVideoControlsHUDView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    let engine: BrowserEngine
+    let fallbackSession: FloatingVideoSession
+    let playerSize: CGSize
+    let localCorner: FloatingVideoCorner
+    let isDark: Bool
+    @Binding var isInteractingWithControls: Bool
+    let onUserActivity: () -> Void
+
+    @State private var scrubPreviewFraction: Double?
+    @State private var volumeDraft: Double?
+
+    private var palette: SequoiaPaletteTokens { engine.settings.paletteID.tokens }
+    private var accentColor: Color { palette.accent(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
+
+    private var usesLivePlaybackState: Bool {
+        engine.floatingVideoPresentation?.sourceTabID == fallbackSession.sourceTabID
+    }
+
+    private var descriptor: FloatingVideoControlDescriptor {
+        if usesLivePlaybackState {
+            return FloatingVideoControlDescriptor.resolve(playbackState: engine.floatingVideoPlaybackState)
+        }
+        return FloatingVideoControlDescriptor.resolve(session: fallbackSession)
+    }
+
+    private var activeDuration: Double? {
+        usesLivePlaybackState ? engine.floatingVideoPlaybackState.duration : fallbackSession.duration
+    }
+
+    private var activeIsLive: Bool {
+        usesLivePlaybackState ? engine.floatingVideoPlaybackState.isLive : fallbackSession.isLive
+    }
+
+    private var activeVolume: Double {
+        usesLivePlaybackState ? engine.floatingVideoPlaybackState.volume : fallbackSession.volume
+    }
+
+    var body: some View {
+        let isCompactWidth = playerSize.width < SequoiaOverlayMetrics.floatingCompactWidthThreshold
+        let clearance = FloatingVideoOverlayView.controlBarClearance(for: localCorner)
+        let currentDescriptor = descriptor
+
+        VStack(spacing: 0) {
+            // Top bar: optional title pill + Interact / Return / PiP / Fullscreen / Close
+            HStack(spacing: SequoiaSpacing.xxs) {
+                if !isCompactWidth {
+                    Text(currentDescriptor.title)
+                        .font(.system(size: SequoiaTypography.caption, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(isHighContrast ? 1.0 : 0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, SequoiaSpacing.sm)
+                        .padding(.vertical, SequoiaSpacing.xxs)
+                        .background(controlPillBackground)
+                }
+
+                Spacer(minLength: SequoiaSpacing.xxs)
+
+                HStack(spacing: SequoiaSpacing.xxs) {
+                    floatingControlButton(
+                        systemName: "cursorarrow.click.2",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: "Interact with Video",
+                        accessibilityLabel: "Interact directly with video controls",
+                        accessibilityID: FloatingVideoAccessibilityID.interactMode
+                    ) {
+                        engine.toggleFloatingInteractionMode()
+                    }
+
+                    floatingControlButton(
+                        systemName: "arrow.up.left.and.arrow.down.right",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: "Return to Tab",
+                        accessibilityLabel: "Return to source tab",
+                        accessibilityID: FloatingVideoAccessibilityID.returnToTab
+                    ) {
+                        engine.returnToFloatingVideoSourceTab()
+                    }
+
+                    floatingControlButton(
+                        systemName: "pip.enter",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: "System Picture in Picture",
+                        accessibilityLabel: "Enter System Picture in Picture",
+                        accessibilityID: FloatingVideoAccessibilityID.systemPiP
+                    ) {
+                        engine.requestFloatingVideoSystemPiP()
+                    }
+
+                    floatingControlButton(
+                        systemName: "arrow.down.left.and.arrow.up.right",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: "Fullscreen",
+                        accessibilityLabel: "Enter Fullscreen",
+                        accessibilityID: FloatingVideoAccessibilityID.fullscreen
+                    ) {
+                        engine.requestFloatingVideoFullscreen()
+                    }
+
+                    floatingControlButton(
+                        systemName: "xmark",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: "Close Floating Video",
+                        accessibilityLabel: "Close Floating Video",
+                        accessibilityID: FloatingVideoAccessibilityID.close
+                    ) {
+                        engine.closeFloatingVideoPlayer()
+                    }
+                }
+            }
+            .padding(.leading, SequoiaSpacing.sm + clearance.topLeading)
+            .padding(.trailing, SequoiaSpacing.sm + clearance.topTrailing)
+            .padding(.top, SequoiaSpacing.sm)
+            .padding(.bottom, SequoiaSpacing.md)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity((reduceTransparency || isHighContrast) ? 0.86 : 0.62),
+                        Color.black.opacity(0.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+
+            Spacer(minLength: 0)
+
+            // Bottom bar: Live pill or Scrubber + Transport & Volume
+            VStack(spacing: SequoiaSpacing.xs) {
+                if currentDescriptor.showsLiveBadge {
+                    HStack {
+                        HStack(spacing: SequoiaSpacing.xs) {
+                            Circle()
+                                .fill(Color(hex: "#EF4444"))
+                                .frame(width: SequoiaSpacing.xs, height: SequoiaSpacing.xs)
+                            Text("LIVE")
+                                .font(.system(size: SequoiaTypography.micro, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.white)
+                        }
+                        .padding(.horizontal, SequoiaSpacing.sm)
+                        .padding(.vertical, SequoiaSpacing.xxs)
+                        .background(controlPillBackground)
+                        .accessibilityLabel("Live broadcast")
+                        .accessibilityIdentifier(FloatingVideoAccessibilityID.liveBadge)
+
+                        Spacer(minLength: 0)
+                    }
+                } else if currentDescriptor.showsScrubber {
+                    VStack(spacing: SequoiaSpacing.xxs) {
+                        scrubberBar(for: currentDescriptor)
+
+                        HStack {
+                            Text(currentDescriptor.elapsedLabel)
+                            Spacer(minLength: 0)
+                            Text(currentDescriptor.remainingLabel)
+                        }
+                        .font(.system(size: SequoiaTypography.micro, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.82))
+                    }
+                }
+
+                // Transport + Volume Row
+                HStack(spacing: SequoiaSpacing.xxs) {
+                    floatingControlButton(
+                        systemName: "gobackward.10",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        isDisabled: !currentDescriptor.canSeek,
+                        helpText: "Seek Back 10 Seconds",
+                        accessibilityLabel: "Seek back 10 seconds",
+                        accessibilityID: FloatingVideoAccessibilityID.seekBack
+                    ) {
+                        engine.seekFloatingVideo(by: -10)
+                    }
+
+                    floatingControlButton(
+                        systemName: currentDescriptor.playPauseSymbol,
+                        size: SequoiaOverlayMetrics.hudButtonSize,
+                        iconSize: SequoiaTypography.footnote,
+                        isProminent: true,
+                        helpText: currentDescriptor.isPlaying ? "Pause" : "Play",
+                        accessibilityLabel: currentDescriptor.isPlaying ? "Pause video" : "Play video",
+                        accessibilityID: FloatingVideoAccessibilityID.playPause
+                    ) {
+                        engine.toggleFloatingVideoPlayPause()
+                    }
+
+                    floatingControlButton(
+                        systemName: "goforward.10",
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        isDisabled: !currentDescriptor.canSeek,
+                        helpText: "Seek Forward 10 Seconds",
+                        accessibilityLabel: "Seek forward 10 seconds",
+                        accessibilityID: FloatingVideoAccessibilityID.seekForward
+                    ) {
+                        engine.seekFloatingVideo(by: 10)
+                    }
+
+                    Spacer(minLength: SequoiaSpacing.xxs)
+
+                    floatingControlButton(
+                        systemName: currentDescriptor.muteSymbol,
+                        size: SequoiaOverlayMetrics.hudCompactButtonSize,
+                        iconSize: SequoiaTypography.caption,
+                        helpText: currentDescriptor.isMuted ? "Unmute" : "Mute",
+                        accessibilityLabel: currentDescriptor.isMuted ? "Unmute video" : "Mute video",
+                        accessibilityID: FloatingVideoAccessibilityID.mute
+                    ) {
+                        engine.toggleFloatingVideoMute()
+                    }
+
+                    if !isCompactWidth {
+                        compactVolumeSlider(for: currentDescriptor)
+                    }
+                }
+                .padding(.leading, clearance.bottomLeading)
+                .padding(.trailing, clearance.bottomTrailing)
+            }
+            .padding(.horizontal, SequoiaSpacing.sm)
+            .padding(.top, SequoiaSpacing.md)
+            .padding(.bottom, SequoiaSpacing.sm)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.0),
+                        Color.black.opacity((reduceTransparency || isHighContrast) ? 0.90 : 0.72),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    private func scrubberBar(for currentDescriptor: FloatingVideoControlDescriptor) -> some View {
+        let fraction = scrubPreviewFraction ?? currentDescriptor.progressFraction
+        let durationSnapshot = activeDuration
+        let isLiveSnapshot = activeIsLive
+
+        return GeometryReader { geo in
+            let trackWidth = max(1, geo.size.width)
+            let filledWidth = trackWidth * max(0, min(1, fraction))
+
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.26))
+                    .frame(height: 3.5)
+
+                Capsule(style: .continuous)
+                    .fill(accentColor)
+                    .frame(width: filledWidth, height: 3.5)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
+                    .offset(x: max(0, min(trackWidth - 9, filledWidth - 4.5)))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        isInteractingWithControls = true
+                        onUserActivity()
+                        let nextFraction = max(0, min(1, Double(value.location.x / trackWidth)))
+                        scrubPreviewFraction = nextFraction
+                    }
+                    .onEnded { value in
+                        let finalFraction = max(0, min(1, Double(value.location.x / trackWidth)))
+                        scrubPreviewFraction = nil
+                        isInteractingWithControls = false
+                        if let duration = durationSnapshot, duration.isFinite, duration > 0 {
+                            engine.seekFloatingVideo(to: duration * finalFraction)
+                        }
+                        onUserActivity()
+                    }
+            )
+        }
+        .frame(height: 14)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(currentDescriptor.elapsedLabel) of \(MusicTimeFormatter.formatOptionalDuration(durationSnapshot, isLive: isLiveSnapshot))")
+        .accessibilityIdentifier(FloatingVideoAccessibilityID.scrubber)
+    }
+
+    private func compactVolumeSlider(for currentDescriptor: FloatingVideoControlDescriptor) -> some View {
+        let currentVolume = volumeDraft ?? (currentDescriptor.isMuted ? 0 : activeVolume)
+
+        return GeometryReader { geo in
+            let trackWidth = max(1, geo.size.width)
+            let clamped = max(0, min(1, currentVolume))
+            let filledWidth = trackWidth * clamped
+
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.24))
+                    .frame(height: 3)
+
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.92))
+                    .frame(width: filledWidth, height: 3)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 8, height: 8)
+                    .offset(x: max(0, min(trackWidth - 8, filledWidth - 4)))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        isInteractingWithControls = true
+                        onUserActivity()
+                        let next = max(0, min(1, Double(value.location.x / trackWidth)))
+                        volumeDraft = next
+                        engine.setFloatingVideoVolume(next)
+                    }
+                    .onEnded { value in
+                        let next = max(0, min(1, Double(value.location.x / trackWidth)))
+                        volumeDraft = nil
+                        isInteractingWithControls = false
+                        engine.setFloatingVideoVolume(next)
+                        onUserActivity()
+                    }
+            )
+        }
+        .frame(width: SequoiaOverlayMetrics.hudVolumeSliderWidth, height: 18)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Video volume")
+        .accessibilityValue("\(Int(round(max(0, min(1, currentVolume)) * 100))) percent")
+        .accessibilityIdentifier(FloatingVideoAccessibilityID.volume)
+    }
 
     private var controlPillBackground: some View {
         Capsule(style: .continuous)
@@ -807,7 +1087,7 @@ public struct FloatingVideoOverlayView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button {
-            revealControlsTemporarily()
+            onUserActivity()
             action()
         } label: {
             Image(systemName: systemName)
@@ -842,17 +1122,5 @@ public struct FloatingVideoOverlayView: View {
         .help(helpText)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityIdentifier(accessibilityID)
-    }
-
-    private func revealControlsTemporarily() {
-        controlsVisible = true
-        autoHideTask?.cancel()
-        autoHideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.2))
-            guard !Task.isCancelled else { return }
-            if !isInteractingWithControls && !isDragging && !isResizing && !isControlsFocused {
-                controlsVisible = false
-            }
-        }
     }
 }

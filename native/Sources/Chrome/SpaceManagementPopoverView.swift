@@ -55,17 +55,20 @@ public struct SpaceDeletionAlertModifier: ViewModifier {
     @Binding public var pendingSummary: SpaceDeletionSummary?
     @Binding public var isDeleting: Bool
     @Binding public var lastResult: SpaceDeletionResult?
+    public let onDeferredToUnsavedWorkPrompt: (() -> Void)?
 
     public init(
         engine: BrowserEngine,
         pendingSummary: Binding<SpaceDeletionSummary?>,
         isDeleting: Binding<Bool>,
-        lastResult: Binding<SpaceDeletionResult?>
+        lastResult: Binding<SpaceDeletionResult?>,
+        onDeferredToUnsavedWorkPrompt: (() -> Void)? = nil
     ) {
         self.engine = engine
         self._pendingSummary = pendingSummary
         self._isDeleting = isDeleting
         self._lastResult = lastResult
+        self.onDeferredToUnsavedWorkPrompt = onDeferredToUnsavedWorkPrompt
     }
 
     public func body(content: Content) -> some View {
@@ -89,9 +92,14 @@ public struct SpaceDeletionAlertModifier: ViewModifier {
                     pendingSummary = nil
                     isDeleting = true
                     Task { @MainActor in
-                        let result = await engine.deleteSpaceConfirmed(id: summary.spaceID)
+                        let result = await engine.requestDeleteSpace(id: summary.spaceID)
                         isDeleting = false
-                        lastResult = result
+                        if let result {
+                            lastResult = result
+                        } else {
+                            // A115: Deferred to BrowserShellView's unsaved-work alert; dismiss popover/sheet cleanly.
+                            onDeferredToUnsavedWorkPrompt?()
+                        }
                     }
                 }
             } message: {
@@ -106,14 +114,16 @@ public extension View {
         engine: BrowserEngine,
         pendingSummary: Binding<SpaceDeletionSummary?>,
         isDeleting: Binding<Bool>,
-        lastResult: Binding<SpaceDeletionResult?>
+        lastResult: Binding<SpaceDeletionResult?>,
+        onDeferredToUnsavedWorkPrompt: (() -> Void)? = nil
     ) -> some View {
         modifier(
             SpaceDeletionAlertModifier(
                 engine: engine,
                 pendingSummary: pendingSummary,
                 isDeleting: isDeleting,
-                lastResult: lastResult
+                lastResult: lastResult,
+                onDeferredToUnsavedWorkPrompt: onDeferredToUnsavedWorkPrompt
             )
         )
     }
@@ -129,6 +139,7 @@ public struct SpaceManagementContentView: View {
     public let isDark: Bool
     public let compactEmbedded: Bool
     public let onDidSwitchSpace: (() -> Void)?
+    public let onDeferredToUnsavedWorkPrompt: (() -> Void)?
 
     @State private var hoveredSpaceID: UUID?
     @State private var editingSpaceID: UUID?
@@ -147,12 +158,14 @@ public struct SpaceManagementContentView: View {
         engine: BrowserEngine,
         isDark: Bool,
         compactEmbedded: Bool = false,
-        onDidSwitchSpace: (() -> Void)? = nil
+        onDidSwitchSpace: (() -> Void)? = nil,
+        onDeferredToUnsavedWorkPrompt: (() -> Void)? = nil
     ) {
         self.engine = engine
         self.isDark = isDark
         self.compactEmbedded = compactEmbedded
         self.onDidSwitchSpace = onDidSwitchSpace
+        self.onDeferredToUnsavedWorkPrompt = onDeferredToUnsavedWorkPrompt
     }
 
     private var settings: BrowserSettings { engine.settings }
@@ -200,7 +213,8 @@ public struct SpaceManagementContentView: View {
             engine: engine,
             pendingSummary: $pendingDeletionSummary,
             isDeleting: $isDeletingSpace,
-            lastResult: $lastDeletionResult
+            lastResult: $lastDeletionResult,
+            onDeferredToUnsavedWorkPrompt: onDeferredToUnsavedWorkPrompt
         )
     }
 
@@ -507,6 +521,7 @@ public struct SpaceManagementContentView: View {
 @MainActor
 public struct SpaceManagementPopoverView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.dismiss) private var dismiss
 
     public let engine: BrowserEngine
     public let isDark: Bool
@@ -547,7 +562,11 @@ public struct SpaceManagementPopoverView: View {
                 engine: engine,
                 isDark: isDark,
                 compactEmbedded: false,
-                onDidSwitchSpace: onDismiss
+                onDidSwitchSpace: onDismiss,
+                onDeferredToUnsavedWorkPrompt: {
+                    onDismiss?()
+                    dismiss()
+                }
             )
         }
         .padding(14)

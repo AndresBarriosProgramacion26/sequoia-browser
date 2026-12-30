@@ -813,10 +813,15 @@ public final class TabStore {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else {
             return nil
         }
-        mutate(&tabs[index])
-        if tabs[index].isPrivate {
-            tabs[index].isPinned = false
-            tabs[index].pinID = nil
+        var copy = tabs[index]
+        mutate(&copy)
+        if copy.isPrivate {
+            copy.isPinned = false
+            copy.pinID = nil
+        }
+        // A127 Hotspot #8: Skip array write when nothing changed so SwiftUI @Observable observers don't churn.
+        if copy != tabs[index] {
+            tabs[index] = copy
         }
         return tabs[index]
     }

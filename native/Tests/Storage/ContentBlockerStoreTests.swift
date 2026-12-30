@@ -102,12 +102,15 @@ final class ContentBlockerStoreTests: XCTestCase {
         let lastActionType = (parsedRules.last?["action"] as? [String: Any])?["type"] as? String
         XCTAssertEqual(lastActionType, "ignore-previous-rules")
 
-        let urlFilters = parsedRules.compactMap { ($0["trigger"] as? [String: Any])?["url-filter"] as? String }
-        XCTAssertTrue(urlFilters.contains(where: { $0.contains("/blocked-tracker/") }))
-        XCTAssertTrue(urlFilters.contains(where: { $0.contains("/ads/blocked-banner") }))
-        XCTAssertTrue(urlFilters.contains(where: { $0.contains("/tracker/unsolicited-auth-prompt") }))
-        XCTAssertFalse(urlFilters.contains(where: { $0.contains("/allowed") }))
-        XCTAssertFalse(urlFilters.contains(where: { $0.contains("/oauth/") }))
+        let blockURLFilters = parsedRules.compactMap { rule -> String? in
+            guard (rule["action"] as? [String: Any])?["type"] as? String == "block" else { return nil }
+            return (rule["trigger"] as? [String: Any])?["url-filter"] as? String
+        }
+        XCTAssertTrue(blockURLFilters.contains(where: { $0.contains("/blocked-tracker/") }))
+        XCTAssertTrue(blockURLFilters.contains(where: { $0.contains("/ads/blocked-banner") }))
+        XCTAssertTrue(blockURLFilters.contains(where: { $0.contains("/tracker/unsolicited-auth-prompt") }))
+        XCTAssertFalse(blockURLFilters.contains(where: { $0.contains("/allowed") }))
+        XCTAssertFalse(blockURLFilters.contains(where: { $0.contains("/oauth/") }))
 
         // Cold compilation against a fresh isolated WebKit content rule list store.
         let storeDir = makeStoreDirectory(name: "cold-then-cached")
@@ -435,5 +438,206 @@ final class ContentBlockerStoreTests: XCTestCase {
         let disposableDir = ContentBlockerStore.defaultStoreDirectoryURL(for: disposableRuntime)
         XCTAssertTrue(disposableDir.standardizedFileURL.path.hasPrefix(tempPath))
         XCTAssertEqual(disposableDir.lastPathComponent, "ContentRuleLists")
+    }
+
+    // MARK: - 7. A103: Expanded MIT Ruleset Coverage, 1.0.0 -> 1.1.0 Cache Invalidation & Unknown Input Rejection
+
+    func testA103ExpandedMITRulesetCoverageVersionBumpAndUnknownInputRejection() async throws {
+        let manifestURL = try resolveBundledResource(named: ContentBlockerStore.manifestFilename)
+        let manifest = try JSONDecoder().decode(ContentBlockerManifest.self, from: try Data(contentsOf: manifestURL))
+        let primaryURL = try resolveBundledResource(named: manifest.primaryResource)
+        let primaryData = try Data(contentsOf: primaryURL)
+        let fallbackURL = try resolveBundledResource(named: manifest.fallbackResource)
+        let fallbackData = try Data(contentsOf: fallbackURL)
+        let fallbackSHA = ContentBlockerStore.sha256Hex(for: fallbackData)
+        let fallbackRules = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: fallbackData) as? [[String: Any]]
+        )
+
+        XCTAssertEqual(manifest.version, "1.1.0")
+        XCTAssertTrue(manifest.license.contains("MIT"))
+        XCTAssertGreaterThanOrEqual(manifest.primaryRuleCount, 160)
+        XCTAssertLessThanOrEqual(manifest.primaryRuleCount, 185)
+        XCTAssertEqual(ContentBlockerStore.sha256Hex(for: primaryData), manifest.primarySha256)
+
+        let parsedRules = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: primaryData) as? [[String: Any]]
+        )
+        let blockFilters = parsedRules.compactMap { rule -> String? in
+            guard (rule["action"] as? [String: Any])?["type"] as? String == "block" else { return nil }
+            return (rule["trigger"] as? [String: Any])?["url-filter"] as? String
+        }
+        let ignoreRules = parsedRules.filter {
+            ($0["action"] as? [String: Any])?["type"] as? String == "ignore-previous-rules"
+        }
+        let ignoreFilters = ignoreRules.compactMap { ($0["trigger"] as? [String: Any])?["url-filter"] as? String }
+        let ignoreIfDomains = ignoreRules.flatMap {
+            (($0["trigger"] as? [String: Any])?["if-domain"] as? [String]) ?? []
+        }
+
+        // Expanded A103 third-party tracker/ad-verification coverage assertions.
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("doubleverify") }))
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("adsafeprotected") }))
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("indexexchange") }))
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("posthog") }))
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("browser-intake-datadoghq") }))
+        XCTAssertTrue(blockFilters.contains(where: { $0.contains("lr-ingest") }))
+
+        // Strict preservation of Google Workspace, YouTube, Microsoft, Apple, GitHub & loopback safe paths.
+        XCTAssertTrue(ignoreIfDomains.contains("*maps.google.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*youtubei.googleapis.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*login.microsoftonline.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*appleid.apple.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*github.com"))
+        XCTAssertTrue(ignoreFilters.contains(where: { $0.contains("youtubei") }))
+        XCTAssertTrue(ignoreFilters.contains(where: { $0.contains("127\\.0\\.0\\.1") && $0.contains("/allowed") }))
+        XCTAssertTrue(ignoreFilters.contains(where: { $0.contains("localhost") && $0.contains("/oauth/") }))
+
+        // Upgrade from synthetic 1.0.0 cached list -> real bundled 1.1.0 list invalidates stale 1.0.0 entry.
+        let upgradeDir = makeStoreDirectory(name: "a103-upgrade-100-to-110")
+        let v100JSON = Data("""
+        [
+          {
+            "trigger": {
+              "url-filter": "^https?://127\\\\.0\\\\.0\\\\.1(:[0-9]+)?/blocked-tracker/v100"
+            },
+            "action": { "type": "block" }
+          }
+        ]
+        """.utf8)
+        let v100SHA = ContentBlockerStore.sha256Hex(for: v100JSON)
+        let v100RulesURL = try writeFixtureFile(named: "a103-v100.json", data: v100JSON)
+        let v100Manifest = ContentBlockerManifest(
+            identifier: "local.sequoia.browser.content-blocker.default",
+            version: "1.0.0",
+            license: "MIT",
+            primaryResource: "a103-v100.json",
+            primaryRuleCount: 1,
+            primarySha256: v100SHA,
+            fallbackIdentifier: "local.sequoia.browser.content-blocker.fallback",
+            fallbackResource: "sequoia-fallback-rules.json",
+            fallbackRuleCount: fallbackRules.count,
+            fallbackSha256: fallbackSHA
+        )
+        let v100ManifestURL = try writeFixtureFile(
+            named: "a103-manifest-v100.json",
+            data: try JSONEncoder().encode(v100Manifest)
+        )
+
+        let oldStore = track(
+            ContentBlockerStore(
+                storeDirectoryURL: upgradeDir,
+                bundle: .main,
+                manifestURL: v100ManifestURL,
+                primaryRulesURL: v100RulesURL,
+                fallbackRulesURL: fallbackURL
+            )
+        )
+        let oldStatus = await oldStore.prepareIfNeeded()
+        XCTAssertEqual(oldStatus, .active(ruleCount: 1, version: "1.0.0", usingFallback: false))
+        let oldID = ContentBlockerStore.versionedIdentifier(baseIdentifier: v100Manifest.identifier, sha256: v100SHA)
+
+        let upgradedStore = track(ContentBlockerStore(storeDirectoryURL: upgradeDir, bundle: .main))
+        let upgradedStatus = await upgradedStore.prepareIfNeeded()
+        XCTAssertEqual(
+            upgradedStatus,
+            .active(ruleCount: manifest.primaryRuleCount, version: "1.1.0", usingFallback: false)
+        )
+        let newID = ContentBlockerStore.versionedIdentifier(
+            baseIdentifier: manifest.identifier,
+            sha256: manifest.primarySha256
+        )
+        let identifiersAfterUpgrade = await upgradedStore.availableCompiledIdentifiers()
+        XCTAssertEqual(identifiersAfterUpgrade, [newID])
+        XCTAssertFalse(identifiersAfterUpgrade.contains(oldID))
+
+        // Unknown/untrusted manifest identifier must be rejected cleanly.
+        let untrustedManifest = ContentBlockerManifest(
+            identifier: "com.untrusted.external.ruleset",
+            version: "9.9.9",
+            license: "Unknown",
+            primaryResource: manifest.primaryResource,
+            primaryRuleCount: manifest.primaryRuleCount,
+            primarySha256: manifest.primarySha256,
+            fallbackIdentifier: "com.untrusted.external.fallback",
+            fallbackResource: manifest.fallbackResource,
+            fallbackRuleCount: manifest.fallbackRuleCount,
+            fallbackSha256: manifest.fallbackSha256
+        )
+        let untrustedManifestURL = try writeFixtureFile(
+            named: "untrusted-manifest.json",
+            data: try JSONEncoder().encode(untrustedManifest)
+        )
+        let untrustedStore = track(
+            ContentBlockerStore(
+                storeDirectoryURL: makeStoreDirectory(name: "a103-untrusted-manifest"),
+                bundle: .main,
+                manifestURL: untrustedManifestURL,
+                primaryRulesURL: primaryURL,
+                fallbackRulesURL: fallbackURL
+            )
+        )
+        let untrustedStatus = await untrustedStore.prepareIfNeeded()
+        XCTAssertTrue(untrustedStatus.isUnavailable, "Unknown/untrusted manifest identifier must be rejected")
+        XCTAssertNil(untrustedStore.compiledRuleList)
+    }
+
+    // MARK: - 8. A129: Exact Manifest v1.1.0 Rule Counts, Both SHA-256 Digests & Real WebKit Compilation
+
+    func testA129ManifestVersionRuleCountsDigestsAndGoogleAuthSafeguards() async throws {
+        let manifestURL = try resolveBundledResource(named: ContentBlockerStore.manifestFilename)
+        let manifest = try JSONDecoder().decode(ContentBlockerManifest.self, from: try Data(contentsOf: manifestURL))
+
+        XCTAssertEqual(manifest.version, "1.1.0")
+        XCTAssertEqual(manifest.primaryRuleCount, 180)
+        XCTAssertEqual(manifest.fallbackRuleCount, 16)
+
+        let primaryURL = try resolveBundledResource(named: manifest.primaryResource)
+        let primaryData = try Data(contentsOf: primaryURL)
+        let primaryActualSHA = ContentBlockerStore.sha256Hex(for: primaryData)
+        XCTAssertEqual(primaryActualSHA, manifest.primarySha256)
+
+        let fallbackURL = try resolveBundledResource(named: manifest.fallbackResource)
+        let fallbackData = try Data(contentsOf: fallbackURL)
+        let fallbackActualSHA = ContentBlockerStore.sha256Hex(for: fallbackData)
+        XCTAssertEqual(fallbackActualSHA, manifest.fallbackSha256)
+
+        let primaryRules = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: primaryData) as? [[String: Any]]
+        )
+        let fallbackRules = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: fallbackData) as? [[String: Any]]
+        )
+        XCTAssertEqual(primaryRules.count, 180)
+        XCTAssertEqual(fallbackRules.count, 16)
+
+        // Verify trailing ignore-previous-rules cover Google Account, Gmail, Gemini & YouTube.
+        let lastRuleAction = (primaryRules.last?["action"] as? [String: Any])?["type"] as? String
+        XCTAssertEqual(lastRuleAction, "ignore-previous-rules")
+
+        let ignoreRules = primaryRules.filter {
+            ($0["action"] as? [String: Any])?["type"] as? String == "ignore-previous-rules"
+        }
+        let ignoreIfDomains = Set(
+            ignoreRules.flatMap { (($0["trigger"] as? [String: Any])?["if-domain"] as? [String]) ?? [] }
+        )
+        XCTAssertTrue(ignoreIfDomains.contains("*accounts.google.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*mail.google.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*gemini.google.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*youtube.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*youtubei.googleapis.com"))
+        XCTAssertTrue(ignoreIfDomains.contains("*googlevideo.com"))
+
+        // Compile cleanly via real WKContentRuleListStore.
+        let store = track(
+            ContentBlockerStore(
+                storeDirectoryURL: makeStoreDirectory(name: "a129-manifest-compile"),
+                bundle: .main
+            )
+        )
+        let status = await store.prepareIfNeeded()
+        XCTAssertEqual(status, .active(ruleCount: 180, version: "1.1.0", usingFallback: false))
+        XCTAssertNotNil(store.compiledRuleList)
+        XCTAssertEqual(store.activeRuleSummary?.sha256, primaryActualSHA)
     }
 }

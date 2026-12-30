@@ -47,6 +47,11 @@ public enum RuntimeMode: Sendable, Equatable {
     /// `SEQUOIA_DISPOSABLE_PROFILE=1`): runs full UI against temp storage & disposable Space UUIDs
     /// so automated profiling NEVER touches the owner's signed-in personal container (A85 / §29).
     case isolatedProfile(sessionID: UUID)
+    /// Explicit test-only isolated persistent profile strictly inside `NSTemporaryDirectory`
+    /// (`--isolated-profile-key <key>` or `SEQUOIA_ISOLATED_PROFILE_KEY=<key>`, strict `[A-Za-z0-9._-]`).
+    /// Preserves its temp SQLite & synthetic Space IDs across separate process launches for A124
+    /// multi-process persistence & populated-upgrade testing; NEVER touches the personal container.
+    case isolatedPersistentProfile(profileKey: String)
 
     public var isRunningTests: Bool {
         if case .hostedTest = self {
@@ -59,19 +64,57 @@ public enum RuntimeMode: Sendable, Equatable {
         switch self {
         case .standard:
             return false
-        case .hostedTest, .isolatedProfile:
+        case .hostedTest, .isolatedProfile, .isolatedPersistentProfile:
             return true
         }
+    }
+
+    public var shouldCleanupDirectoryOnTermination: Bool {
+        if case .isolatedProfile = self {
+            return true
+        }
+        return false
+    }
+
+    public static func sanitizeProfileKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64,
+              trimmed != ".",
+              !trimmed.hasPrefix("."),
+              !trimmed.hasSuffix("."),
+              !trimmed.hasPrefix("-"),
+              !trimmed.contains(".."),
+              trimmed.unicodeScalars.allSatisfy({ scalar in
+                  let v = scalar.value
+                  return (v >= 0x30 && v <= 0x39)
+                      || (v >= 0x41 && v <= 0x5A)
+                      || (v >= 0x61 && v <= 0x7A)
+                      || scalar == "." || scalar == "_" || scalar == "-"
+              })
+        else {
+            return nil
+        }
+        return trimmed
     }
 }
 
 public struct RuntimeEnvironment: Sendable, Equatable {
     public let mode: RuntimeMode
     public let identity: AppIdentity
+    /// Non-nil when an explicit isolation flag or environment variable was malformed, duplicated,
+    /// missing a value, or conflicting (A141). `RuntimeEnvironment.detect` always fails closed
+    /// to an ephemeral `.isolatedProfile` (never `.standard`) when this is non-nil.
+    public let isolationValidationError: String?
 
-    public init(mode: RuntimeMode, identity: AppIdentity) {
+    public init(
+        mode: RuntimeMode,
+        identity: AppIdentity,
+        isolationValidationError: String? = nil
+    ) {
         self.mode = mode
         self.identity = identity
+        self.isolationValidationError = isolationValidationError
     }
 
     public var isRunningTests: Bool {
@@ -90,6 +133,8 @@ public struct RuntimeEnvironment: Sendable, Equatable {
             return "\(identity.bundleIdentifier).tests.\(sessionID.uuidString)"
         case .isolatedProfile(let sessionID):
             return "\(identity.bundleIdentifier).disposable.\(sessionID.uuidString)"
+        case .isolatedPersistentProfile(let key):
+            return "\(identity.bundleIdentifier).isolated.\(key)"
         }
     }
 
@@ -102,7 +147,7 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         switch mode {
         case .standard:
             return nil
-        case .hostedTest, .isolatedProfile:
+        case .hostedTest, .isolatedProfile, .isolatedPersistentProfile:
             return storageDirectoryURL(temporaryDirectory: temporaryDirectory)
                 .appendingPathComponent("preferences.json", isDirectory: false)
         }
@@ -125,6 +170,10 @@ public struct RuntimeEnvironment: Sendable, Equatable {
             return temporaryDirectory
                 .appendingPathComponent("SequoiaDisposableProfiles", isDirectory: true)
                 .appendingPathComponent(sessionID.uuidString, isDirectory: true)
+        case .isolatedPersistentProfile(let key):
+            return temporaryDirectory
+                .appendingPathComponent("SequoiaIsolatedPersistentProfiles", isDirectory: true)
+                .appendingPathComponent(key, isDirectory: true)
         case .standard:
             let base = applicationSupportDirectory ?? temporaryDirectory
             return base.appendingPathComponent(identity.bundleIdentifier, isDirectory: true)
@@ -138,20 +187,183 @@ public struct RuntimeEnvironment: Sendable, Equatable {
         bundle: Bundle = .main,
         sessionID: UUID = UUID()
     ) -> RuntimeEnvironment {
+        let identity = AppIdentity.from(bundle: bundle)
         let testEnvPresent = environment["XCTestConfigurationFilePath"] != nil
             || environment["XCTestBundlePath"] != nil
             || environment["XCTestSessionIdentifier"] != nil
-        let mode: RuntimeMode
         if testEnvPresent || hasXCTestClass {
-            mode = .hostedTest(sessionID: sessionID)
-        } else if arguments.contains("--disposable-profile")
-            || environment["SEQUOIA_DISPOSABLE_PROFILE"] == "1"
-        {
-            mode = .isolatedProfile(sessionID: sessionID)
-        } else {
-            mode = .standard
+            return RuntimeEnvironment(mode: .hostedTest(sessionID: sessionID), identity: identity)
         }
-        return RuntimeEnvironment(mode: mode, identity: AppIdentity.from(bundle: bundle))
+
+        // A141: Fail-closed isolation parser. Any explicit isolation CLI flag or environment
+        // variable that is missing a value, malformed, duplicated, next-flag-as-value, or
+        // conflicting MUST NEVER fall through to `.standard`.
+        var cliPersistentRawKeys: [String?] = []
+        var cliPersistentFlagCount = 0
+        var cliDisposableRequested = false
+        var cliValidationError: String?
+
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--isolated-profile-key" {
+                cliPersistentFlagCount += 1
+                if index + 1 < arguments.count {
+                    let next = arguments[index + 1]
+                    if next.hasPrefix("-") {
+                        cliPersistentRawKeys.append(nil)
+                        cliValidationError = cliValidationError
+                            ?? "Missing value for --isolated-profile-key (next token is a flag)."
+                    } else {
+                        cliPersistentRawKeys.append(next)
+                        index += 1
+                    }
+                } else {
+                    cliPersistentRawKeys.append(nil)
+                    cliValidationError = cliValidationError
+                        ?? "Missing value for --isolated-profile-key."
+                }
+            } else if arg.hasPrefix("--isolated-profile-key=") {
+                cliPersistentFlagCount += 1
+                let value = String(arg.dropFirst("--isolated-profile-key=".count))
+                cliPersistentRawKeys.append(value)
+            } else if arg == "--disposable-profile" {
+                cliDisposableRequested = true
+            } else if arg.hasPrefix("--disposable-profile=") {
+                cliDisposableRequested = true
+                cliValidationError = cliValidationError
+                    ?? "Unexpected value supplied to --disposable-profile."
+            }
+            index += 1
+        }
+
+        if cliPersistentFlagCount > 1 {
+            cliValidationError = cliValidationError
+                ?? "Duplicate --isolated-profile-key options are not permitted."
+        }
+
+        let envPersistentKeyPresent = environment["SEQUOIA_ISOLATED_PROFILE_KEY"] != nil
+        let envPersistentRawKey = environment["SEQUOIA_ISOLATED_PROFILE_KEY"]
+
+        var envDisposableRequested = false
+        var envDisposableError: String?
+        if let rawDisposable = environment["SEQUOIA_DISPOSABLE_PROFILE"] {
+            let normalized = rawDisposable.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized == "1" || normalized == "true" || normalized == "yes" {
+                envDisposableRequested = true
+            } else if normalized == "0" || normalized == "false" || normalized == "no" {
+                envDisposableRequested = false
+            } else {
+                envDisposableRequested = true
+                envDisposableError = "Invalid SEQUOIA_DISPOSABLE_PROFILE value."
+            }
+        }
+
+        let anyPersistentRequested = cliPersistentFlagCount > 0 || envPersistentKeyPresent
+        let anyDisposableRequested = cliDisposableRequested || envDisposableRequested
+
+        guard anyPersistentRequested || anyDisposableRequested else {
+            return RuntimeEnvironment(mode: .standard, identity: identity)
+        }
+
+        // Fail closed on any parser/env syntax error or conflicting isolation modes.
+        if let error = cliValidationError ?? envDisposableError {
+            return RuntimeEnvironment(
+                mode: .isolatedProfile(sessionID: sessionID),
+                identity: identity,
+                isolationValidationError: error
+            )
+        }
+
+        if anyPersistentRequested && anyDisposableRequested {
+            return RuntimeEnvironment(
+                mode: .isolatedProfile(sessionID: sessionID),
+                identity: identity,
+                isolationValidationError: "Conflicting isolation modes requested (persistent profile key and disposable profile)."
+            )
+        }
+
+        if anyPersistentRequested {
+            let sanitizedCLI: String?
+            if let firstCLIRaw = cliPersistentRawKeys.first {
+                guard let validCLI = RuntimeMode.sanitizeProfileKey(firstCLIRaw) else {
+                    return RuntimeEnvironment(
+                        mode: .isolatedProfile(sessionID: sessionID),
+                        identity: identity,
+                        isolationValidationError: "Invalid --isolated-profile-key value."
+                    )
+                }
+                sanitizedCLI = validCLI
+            } else {
+                sanitizedCLI = nil
+            }
+
+            let sanitizedEnv: String?
+            if envPersistentKeyPresent {
+                guard let validEnv = RuntimeMode.sanitizeProfileKey(envPersistentRawKey) else {
+                    return RuntimeEnvironment(
+                        mode: .isolatedProfile(sessionID: sessionID),
+                        identity: identity,
+                        isolationValidationError: "Invalid SEQUOIA_ISOLATED_PROFILE_KEY value."
+                    )
+                }
+                sanitizedEnv = validEnv
+            } else {
+                sanitizedEnv = nil
+            }
+
+            if let sanitizedCLI, let sanitizedEnv, sanitizedCLI != sanitizedEnv {
+                return RuntimeEnvironment(
+                    mode: .isolatedProfile(sessionID: sessionID),
+                    identity: identity,
+                    isolationValidationError: "Conflicting CLI and environment isolated profile keys."
+                )
+            }
+
+            if let resolvedKey = sanitizedCLI ?? sanitizedEnv {
+                return RuntimeEnvironment(
+                    mode: .isolatedPersistentProfile(profileKey: resolvedKey),
+                    identity: identity
+                )
+            }
+
+            return RuntimeEnvironment(
+                mode: .isolatedProfile(sessionID: sessionID),
+                identity: identity,
+                isolationValidationError: "Isolated profile key could not be resolved."
+            )
+        }
+
+        return RuntimeEnvironment(mode: .isolatedProfile(sessionID: sessionID), identity: identity)
+    }
+
+    /// Extracts explicit `http://` or `https://` positional launch URLs from `arguments`
+    /// while skipping `argv[0]`, options (`-...`), and the value token following `--isolated-profile-key`.
+    public static func extractLaunchURLStrings(from arguments: [String]) -> [String] {
+        guard arguments.count > 1 else { return [] }
+        var urls: [String] = []
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--isolated-profile-key" {
+                if index + 1 < arguments.count && !arguments[index + 1].hasPrefix("-") {
+                    index += 2
+                } else {
+                    index += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            let lower = arg.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                urls.append(arg)
+            }
+            index += 1
+        }
+        return urls
     }
 }
 
@@ -409,6 +621,10 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
     public var isWebContentTerminated: Bool
     public var lastError: TabErrorState?
     public var isPendingLazyLoad: Bool
+    public var isHibernated: Bool
+    public var hasUnsavedChanges: Bool
+    public var isCapturingCamera: Bool
+    public var isCapturingMicrophone: Bool
     public var lastActiveAt: Date
 
     public init(
@@ -432,6 +648,10 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
         isWebContentTerminated: Bool = false,
         lastError: TabErrorState? = nil,
         isPendingLazyLoad: Bool = false,
+        isHibernated: Bool = false,
+        hasUnsavedChanges: Bool = false,
+        isCapturingCamera: Bool = false,
+        isCapturingMicrophone: Bool = false,
         lastActiveAt: Date = Date()
     ) {
         self.id = id
@@ -454,6 +674,10 @@ public struct BrowserTab: Identifiable, Sendable, Equatable {
         self.isWebContentTerminated = isWebContentTerminated
         self.lastError = lastError
         self.isPendingLazyLoad = isPendingLazyLoad
+        self.isHibernated = isHibernated
+        self.hasUnsavedChanges = hasUnsavedChanges
+        self.isCapturingCamera = isCapturingCamera
+        self.isCapturingMicrophone = isCapturingMicrophone
         self.lastActiveAt = lastActiveAt
     }
 
@@ -691,6 +915,40 @@ public enum CornerRadiusID: String, CaseIterable, Sendable, Equatable, Codable, 
     }
 }
 
+public enum TabHibernationThreshold: String, CaseIterable, Sendable, Equatable, Codable, Identifiable {
+    case off = "off"
+    case fifteenMinutes = "15m"
+    case thirtyMinutes = "30m"
+    case oneHour = "1h"
+    case twoHours = "2h"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .fifteenMinutes: return "15 minutes"
+        case .thirtyMinutes: return "30 minutes"
+        case .oneHour: return "1 hour"
+        case .twoHours: return "2 hours"
+        }
+    }
+
+    public var idleSeconds: TimeInterval? {
+        switch self {
+        case .off: return nil
+        case .fifteenMinutes: return 15 * 60
+        case .thirtyMinutes: return 30 * 60
+        case .oneHour: return 60 * 60
+        case .twoHours: return 120 * 60
+        }
+    }
+
+    public var isEnabled: Bool {
+        self != .off
+    }
+}
+
 public struct BrowserSettings: Sendable, Equatable, Codable {
     public var theme: ThemePreference
     public var tabArchitecture: TabArchitecture
@@ -705,6 +963,7 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
     public var searchProvider: SearchProviderConfig
     public var contentBlockerEnabled: Bool
     public var floatingVideo: FloatingVideoSettings
+    public var tabHibernationThreshold: TabHibernationThreshold
 
     public init(
         theme: ThemePreference = .dark,
@@ -719,7 +978,8 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         showStartClock: Bool = true,
         searchProvider: SearchProviderConfig = .default,
         contentBlockerEnabled: Bool = true,
-        floatingVideo: FloatingVideoSettings = .default
+        floatingVideo: FloatingVideoSettings = .default,
+        tabHibernationThreshold: TabHibernationThreshold = .off
     ) {
         self.theme = theme
         self.tabArchitecture = tabArchitecture
@@ -734,6 +994,7 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         self.searchProvider = searchProvider
         self.contentBlockerEnabled = contentBlockerEnabled
         self.floatingVideo = floatingVideo
+        self.tabHibernationThreshold = tabHibernationThreshold
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -750,6 +1011,7 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         case searchProvider
         case contentBlockerEnabled
         case floatingVideo
+        case tabHibernationThreshold
     }
 
     public init(from decoder: Decoder) throws {
@@ -767,6 +1029,7 @@ public struct BrowserSettings: Sendable, Equatable, Codable {
         self.searchProvider = try container.decodeIfPresent(SearchProviderConfig.self, forKey: .searchProvider) ?? .default
         self.contentBlockerEnabled = try container.decodeIfPresent(Bool.self, forKey: .contentBlockerEnabled) ?? true
         self.floatingVideo = try container.decodeIfPresent(FloatingVideoSettings.self, forKey: .floatingVideo) ?? .default
+        self.tabHibernationThreshold = try container.decodeIfPresent(TabHibernationThreshold.self, forKey: .tabHibernationThreshold) ?? .off
     }
 
     public static let `default` = BrowserSettings()
@@ -1141,6 +1404,7 @@ public struct DataClearingScope: Sendable, Equatable {
     public var clearBookmarksAndFavorites: Bool
     public var clearSavedTabsAndPins: Bool
     public var clearSiteExceptions: Bool
+    public var clearSitePermissions: Bool
 
     public init(
         clearHistory: Bool = true,
@@ -1148,7 +1412,8 @@ public struct DataClearingScope: Sendable, Equatable {
         clearDownloads: Bool = true,
         clearBookmarksAndFavorites: Bool = false,
         clearSavedTabsAndPins: Bool = false,
-        clearSiteExceptions: Bool = false
+        clearSiteExceptions: Bool = false,
+        clearSitePermissions: Bool = false
     ) {
         self.clearHistory = clearHistory
         self.clearSiteData = clearSiteData
@@ -1156,6 +1421,7 @@ public struct DataClearingScope: Sendable, Equatable {
         self.clearBookmarksAndFavorites = clearBookmarksAndFavorites
         self.clearSavedTabsAndPins = clearSavedTabsAndPins
         self.clearSiteExceptions = clearSiteExceptions
+        self.clearSitePermissions = clearSitePermissions
     }
 
     public var isEmpty: Bool {
@@ -1165,6 +1431,7 @@ public struct DataClearingScope: Sendable, Equatable {
             && !clearBookmarksAndFavorites
             && !clearSavedTabsAndPins
             && !clearSiteExceptions
+            && !clearSitePermissions
     }
 
     /// True ONLY when the user explicitly opted to remove open/saved tabs and pins (A65).
@@ -1189,6 +1456,7 @@ public struct DataClearingScope: Sendable, Equatable {
         if clearDownloads { names.append("download records") }
         if clearBookmarksAndFavorites { names.append("bookmarks and Start Page favorites") }
         if clearSiteExceptions { names.append("site protection exceptions") }
+        if clearSitePermissions { names.append("camera and microphone permissions") }
         if clearSavedTabsAndPins {
             names.append(
                 forAllSpaces
@@ -1223,6 +1491,7 @@ public enum PersistenceWriteCategory: String, Sendable, Equatable, Hashable {
     case downloads
     case sessionSnapshot
     case siteExceptions
+    case sitePermissions
 }
 
 public enum TerminationFlushOutcome: Sendable, Equatable {
@@ -1792,6 +2061,17 @@ public struct WebMediaSnapshot: Sendable, Equatable {
     public let isUserInitiated: Bool
     public let canControl: Bool
     public let unavailableReason: String?
+    public let isElementFullscreen: Bool
+    public let hasTrustedMediaIntent: Bool
+    public let readyState: Int
+    public let networkState: Int
+    public let totalVideoFrames: Int
+    public let droppedVideoFrames: Int
+    public let videoRectValid: Bool
+    public let playbackRate: Double
+    public let hasActiveCaptionTrack: Bool
+    /// A113: Whether the active `<video>`/`<audio>` element has `loop = true` (e.g. YouTube Shorts / looping clips).
+    public let isLooping: Bool
     public let updatedAt: Date
 
     public init(
@@ -1814,6 +2094,16 @@ public struct WebMediaSnapshot: Sendable, Equatable {
         isUserInitiated: Bool = false,
         canControl: Bool = true,
         unavailableReason: String? = nil,
+        isElementFullscreen: Bool = false,
+        hasTrustedMediaIntent: Bool? = nil,
+        readyState: Int = 0,
+        networkState: Int = 0,
+        totalVideoFrames: Int = 0,
+        droppedVideoFrames: Int = 0,
+        videoRectValid: Bool = true,
+        playbackRate: Double = 1.0,
+        hasActiveCaptionTrack: Bool = false,
+        isLooping: Bool = false,
         updatedAt: Date = Date()
     ) {
         self.tabID = tabID
@@ -1835,6 +2125,16 @@ public struct WebMediaSnapshot: Sendable, Equatable {
         self.isUserInitiated = isUserInitiated
         self.canControl = canControl
         self.unavailableReason = unavailableReason
+        self.isElementFullscreen = isElementFullscreen
+        self.hasTrustedMediaIntent = hasTrustedMediaIntent ?? isUserInitiated
+        self.readyState = readyState
+        self.networkState = networkState
+        self.totalVideoFrames = totalVideoFrames
+        self.droppedVideoFrames = droppedVideoFrames
+        self.videoRectValid = videoRectValid
+        self.playbackRate = playbackRate
+        self.hasActiveCaptionTrack = hasActiveCaptionTrack
+        self.isLooping = isLooping
         self.updatedAt = updatedAt
     }
 
@@ -1857,7 +2157,101 @@ public enum MediaBridgeCommand: Sendable, Equatable {
     case enterFloatingPresentation
     case exitFloatingPresentation
     case requestFullscreen
+    case exitFullscreen
     case requestSystemPiP
+    case exitSystemPiP
+    case reconcilePresentation
+    case probeVideoFrames
+    case probeDirtyFormState
+}
+
+public enum MediaBridgeCommandStatus: String, Sendable, Equatable, Codable {
+    case success
+    case unsupported
+    case permissionDenied
+    case userActivationRequired
+    case unavailableMedia
+    case changedSource
+    case expiredDocument
+    case invalidState
+    case rejectedPromise
+    case timeout
+    case platformRestriction
+}
+
+public struct MediaBridgeCommandResult: Sendable, Equatable {
+    public let status: MediaBridgeCommandStatus
+    public let detail: String?
+    public let presentationMode: String?
+    public let isPlaying: Bool?
+    public let isMuted: Bool?
+    public let currentTime: Double?
+    public let totalVideoFrames: Int?
+    public let videoRectValid: Bool?
+    public let hasUnsavedChanges: Bool?
+    public let hasBeforeUnloadHandler: Bool?
+    public let isPaused: Bool?
+    public let isSeeking: Bool?
+    public let isEnded: Bool?
+    public let isLooping: Bool?
+    public let readyState: Int?
+    public let networkState: Int?
+    /// A121 privacy-safe boolean signal (zero filenames or file contents).
+    public let hasActiveUploadOrFileSelection: Bool?
+    /// A121 privacy-safe boolean signal for active page-observable WebRTC / screen-share capture.
+    public let hasActiveRealtimeCaptureOrRTC: Bool?
+    /// A143 positive-evidence completeness indicator: `true` ONLY when every required activity probe
+    /// sub-check completed without throwing or encountering unreadable DOM/API state.
+    public let isActivityProbeComplete: Bool?
+    /// A143 conservative uncertainty indicator: `true` whenever a probe error, drag/drop/input-free
+    /// upload risk, unattached media track, or unreadable state makes eviction safety uncertain.
+    public let hasUncertainActivity: Bool?
+
+    public var isSuccess: Bool { status == .success }
+
+    public init(
+        status: MediaBridgeCommandStatus,
+        detail: String? = nil,
+        presentationMode: String? = nil,
+        isPlaying: Bool? = nil,
+        isMuted: Bool? = nil,
+        currentTime: Double? = nil,
+        totalVideoFrames: Int? = nil,
+        videoRectValid: Bool? = nil,
+        hasUnsavedChanges: Bool? = nil,
+        hasBeforeUnloadHandler: Bool? = nil,
+        isPaused: Bool? = nil,
+        isSeeking: Bool? = nil,
+        isEnded: Bool? = nil,
+        isLooping: Bool? = nil,
+        readyState: Int? = nil,
+        networkState: Int? = nil,
+        hasActiveUploadOrFileSelection: Bool? = nil,
+        hasActiveRealtimeCaptureOrRTC: Bool? = nil,
+        isActivityProbeComplete: Bool? = nil,
+        hasUncertainActivity: Bool? = nil
+    ) {
+        self.status = status
+        self.detail = detail
+        self.presentationMode = presentationMode
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.currentTime = currentTime
+        self.totalVideoFrames = totalVideoFrames
+        self.videoRectValid = videoRectValid
+        self.hasUnsavedChanges = hasUnsavedChanges
+        self.hasBeforeUnloadHandler = hasBeforeUnloadHandler
+        self.isPaused = isPaused
+        self.isSeeking = isSeeking
+        self.isEnded = isEnded
+        self.isLooping = isLooping
+        self.readyState = readyState
+        self.networkState = networkState
+        self.hasActiveUploadOrFileSelection = hasActiveUploadOrFileSelection
+        self.hasActiveRealtimeCaptureOrRTC = hasActiveRealtimeCaptureOrRTC
+        self.isActivityProbeComplete = isActivityProbeComplete
+        self.hasUncertainActivity = hasUncertainActivity
+    }
 }
 
 public enum MediaBridgeConfiguration {
@@ -1871,12 +2265,19 @@ public enum MediaBridgeConfiguration {
 public enum TabHibernationProtectionReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case activeTab
     case pinnedTab
+    case privateSession
     case playingAudioOrMedia
     case capturingMedia
     case activeDownload
     case unsavedFormInput
     case activeAuthentication
     case floatingVideoSource
+    case systemPiP
+    case elementFullscreen
+    case transitioningMedia
+    case activePermissionPrompt
+    case activeNavigation
+    case screenCaptureOrUpload
     case uncertainActivity
     case autoEvictionDisabled
     case belowIdleThreshold
@@ -2190,7 +2591,7 @@ public enum FloatingVideoEligibility {
             }
             if allowLoopbackYouTubeFixture,
                (host == "127.0.0.1" || host == "localhost"),
-               url.path.hasPrefix("/phase51/youtube-")
+               (url.path.hasPrefix("/phase51/youtube-") || url.path.hasPrefix("/phase61/youtube-"))
             {
                 return true
             }
@@ -2198,5 +2599,408 @@ public enum FloatingVideoEligibility {
         case .allSupported:
             return true
         }
+    }
+}
+
+// MARK: - Phase 6.1 Unified Video Presentation Coordinator, Capture Permissions & Unsaved Forms
+
+public enum FloatingVideoInteractionMode: String, Sendable, Equatable {
+    /// Default mode: Sequoia owns drag, 4-corner snap, resize, double-click return, and frosted hover controls.
+    case sequoiaControls
+    /// Interactive mode (A97): passes pointer events through to the live video player for captions, quality & site controls.
+    case pageControls
+}
+
+/// Authoritative single-owner video presentation state machine (A107–A112).
+public enum VideoPresentationMode: Sendable, Equatable {
+    case inline
+    case enteringFloating(tabID: UUID, token: UUID)
+    case floating(FloatingVideoSession)
+    case returningInline(tabID: UUID, token: UUID)
+    case enteringSystemPiP(tabID: UUID, token: UUID)
+    case systemPiP(tabID: UUID, identity: BrowsingIdentity)
+    case exitingSystemPiP(tabID: UUID, token: UUID)
+    case enteringFullscreen(tabID: UUID, token: UUID)
+    case elementFullscreen(tabID: UUID, identity: BrowsingIdentity)
+    case exitingFullscreen(tabID: UUID, token: UUID)
+    case recovering(tabID: UUID, attempt: Int)
+    case unavailable(tabID: UUID, reason: String)
+
+    public var ownerTabID: UUID? {
+        switch self {
+        case .inline:
+            return nil
+        case .enteringFloating(let tabID, _),
+             .returningInline(let tabID, _),
+             .enteringSystemPiP(let tabID, _),
+             .systemPiP(let tabID, _),
+             .exitingSystemPiP(let tabID, _),
+             .enteringFullscreen(let tabID, _),
+             .elementFullscreen(let tabID, _),
+             .exitingFullscreen(let tabID, _),
+             .recovering(let tabID, _),
+             .unavailable(let tabID, _):
+            return tabID
+        case .floating(let session):
+            return session.sourceTabID
+        }
+    }
+
+    public var isTransitioning: Bool {
+        switch self {
+        case .enteringFloating, .returningInline, .enteringSystemPiP, .exitingSystemPiP,
+             .enteringFullscreen, .exitingFullscreen, .recovering:
+            return true
+        case .inline, .floating, .systemPiP, .elementFullscreen, .unavailable:
+            return false
+        }
+    }
+
+    public var isSystemPiPActiveOrTransitioning: Bool {
+        switch self {
+        case .enteringSystemPiP, .systemPiP, .exitingSystemPiP:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isElementFullscreenActiveOrTransitioning: Bool {
+        switch self {
+        case .enteringFullscreen, .elementFullscreen, .exitingFullscreen:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Privacy-safe opt-in diagnostic event for A107–A112 transition tracing (anonymous IDs only; zero URLs/titles/tokens).
+public struct VideoDiagnosticEvent: Sendable, Equatable {
+    public let timestamp: Date
+    public let runID: UUID
+    public let tabID: UUID
+    public let documentGeneration: Int
+    public let transitionID: UUID?
+    public let kind: String
+    public let detail: String
+
+    public init(
+        timestamp: Date = Date(),
+        runID: UUID,
+        tabID: UUID,
+        documentGeneration: Int,
+        transitionID: UUID? = nil,
+        kind: String,
+        detail: String
+    ) {
+        self.timestamp = timestamp
+        self.runID = runID
+        self.tabID = tabID
+        self.documentGeneration = documentGeneration
+        self.transitionID = transitionID
+        self.kind = kind
+        self.detail = detail
+    }
+}
+
+// MARK: - Phase 6.1 Unsaved Work Protection Models (A93)
+
+public struct TabDirtyFormState: Sendable, Equatable {
+    public var hasUnsavedChanges: Bool
+    public var hasBeforeUnloadHandler: Bool
+    public var updatedAt: Date
+
+    public init(
+        hasUnsavedChanges: Bool = false,
+        hasBeforeUnloadHandler: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.hasUnsavedChanges = hasUnsavedChanges
+        self.hasBeforeUnloadHandler = hasBeforeUnloadHandler
+        self.updatedAt = updatedAt
+    }
+
+    public var requiresConfirmation: Bool {
+        hasUnsavedChanges || hasBeforeUnloadHandler
+    }
+}
+
+public enum UnsavedWorkActionKind: Sendable, Equatable {
+    case closeTab(UUID)
+    case closeTabs([UUID])
+    case reloadTab(UUID, hard: Bool)
+    case goBack(UUID)
+    case goForward(UUID)
+    case navigateTab(UUID, input: String)
+    case deleteSpace(UUID)
+    case clearSpaceData(UUID, DataClearingScope)
+    case clearAllData(DataClearingScope)
+    case terminateApplication
+}
+
+public struct PendingUnsavedWorkPrompt: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let action: UnsavedWorkActionKind
+    public let affectedTabIDs: [UUID]
+    public let title: String
+    public let message: String
+
+    public init(
+        id: UUID = UUID(),
+        action: UnsavedWorkActionKind,
+        affectedTabIDs: [UUID],
+        title: String = "Leave this page?",
+        message: String = "Changes you made may not be saved."
+    ) {
+        self.id = id
+        self.action = action
+        self.affectedTabIDs = affectedTabIDs
+        self.title = title
+        self.message = message
+    }
+}
+
+// MARK: - Phase 6.1 Secure Camera & Microphone Permission Models (A94)
+
+public enum MediaCaptureResource: String, CaseIterable, Sendable, Equatable, Hashable, Codable, Identifiable {
+    case camera
+    case microphone
+    case cameraAndMicrophone
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .camera: return "Camera"
+        case .microphone: return "Microphone"
+        case .cameraAndMicrophone: return "Camera and Microphone"
+        }
+    }
+
+    public var atomicResources: [MediaCaptureResource] {
+        switch self {
+        case .camera: return [.camera]
+        case .microphone: return [.microphone]
+        case .cameraAndMicrophone: return [.camera, .microphone]
+        }
+    }
+}
+
+public enum SitePermissionDecision: String, CaseIterable, Sendable, Equatable, Hashable, Codable {
+    case ask
+    case allowOnce
+    case allow
+    case deny
+}
+
+public struct SiteMediaPermissionRecord: Identifiable, Sendable, Equatable, Hashable, Codable {
+    public let spaceID: UUID
+    public let origin: String
+    public let resource: MediaCaptureResource
+    public let decision: SitePermissionDecision
+    public let updatedAt: Date
+
+    public var id: String { "\(spaceID.uuidString):\(origin):\(resource.rawValue)" }
+
+    public init(
+        spaceID: UUID,
+        origin: String,
+        resource: MediaCaptureResource,
+        decision: SitePermissionDecision,
+        updatedAt: Date = Date()
+    ) {
+        self.spaceID = spaceID
+        self.origin = origin.lowercased()
+        self.resource = resource
+        self.decision = decision
+        self.updatedAt = updatedAt
+    }
+
+    /// Validates whether `origin` is a secure origin eligible for camera/microphone access
+    /// (`https://...` or loopback `http://127.0.0.1[:port]` / `http://localhost[:port]` for local testing).
+    public static func isSecureCaptureOrigin(_ origin: String) -> Bool {
+        guard let url = URL(string: origin),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        if scheme == "https" {
+            return true
+        }
+        if scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            return true
+        }
+        return false
+    }
+}
+
+public struct PendingMediaPermissionPrompt: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let tabID: UUID
+    public let identity: BrowsingIdentity
+    public let origin: String
+    public let resource: MediaCaptureResource
+    public let isPrivate: Bool
+    public let canPersistSiteChoice: Bool
+
+    public init(
+        id: UUID = UUID(),
+        tabID: UUID,
+        identity: BrowsingIdentity,
+        origin: String,
+        resource: MediaCaptureResource,
+        isPrivate: Bool,
+        canPersistSiteChoice: Bool? = nil
+    ) {
+        self.id = id
+        self.tabID = tabID
+        self.identity = identity
+        self.origin = origin
+        self.resource = resource
+        self.isPrivate = isPrivate
+        self.canPersistSiteChoice = canPersistSiteChoice ?? (!isPrivate && SiteMediaPermissionRecord.isSecureCaptureOrigin(origin))
+    }
+}
+
+public enum SystemMediaAuthorizationStatus: String, Sendable, Equatable {
+    case authorized
+    case notDetermined
+    case denied
+    case restricted
+    case unavailable
+}
+
+// MARK: - Phase 6.2 Truthful Video Recovery, Power Awareness & Isolated Volatile Playback State
+
+/// A120: Distinct video playback health classifications (never collapsing geometry/time into verified visible motion).
+public enum VideoPlaybackHealthState: String, Sendable, Equatable, Codable {
+    case playing
+    case paused
+    case buffering
+    case seeking
+    case ended
+    case looping
+    case stalled
+    case frozen
+    case blackOutput
+    case surfaceDetached
+    case systemPiP
+    case elementFullscreen
+    case processTerminated
+    case unsupported
+    case inconclusive
+}
+
+/// A120: Truthful recovery outcome explicitly distinguishing structural presentation restoration from visible-frame proof.
+public struct VideoRecoveryOutcome: Sendable, Equatable {
+    public let succeeded: Bool
+    public let presentationRestored: Bool
+    public let visibleFramesVerified: Bool
+    public let healthState: VideoPlaybackHealthState
+    public let restoredMode: VideoPresentationMode
+    public let detail: String
+
+    public init(
+        succeeded: Bool,
+        presentationRestored: Bool,
+        visibleFramesVerified: Bool,
+        healthState: VideoPlaybackHealthState,
+        restoredMode: VideoPresentationMode,
+        detail: String
+    ) {
+        self.succeeded = succeeded
+        self.presentationRestored = presentationRestored
+        self.visibleFramesVerified = visibleFramesVerified
+        self.healthState = healthState
+        self.restoredMode = restoredMode
+        self.detail = detail
+    }
+}
+
+/// A127 Hotspot #3: Isolated volatile playback state for the floating video HUD so 1 Hz progress ticks
+/// never invalidate `BrowserShellView` when floating controls are hidden.
+@MainActor
+@Observable
+public final class FloatingVideoPlaybackState {
+    public var title: String = ""
+    public var isPlaying: Bool = false
+    public var isMuted: Bool = false
+    public var volume: Double = 1.0
+    public var currentTime: Double = 0
+    public var duration: Double? = nil
+    public var isLive: Bool = false
+    public var canControl: Bool = true
+
+    public init() {}
+
+    public func sync(from session: FloatingVideoSession) {
+        if title != session.title { title = session.title }
+        if isPlaying != session.isPlaying { isPlaying = session.isPlaying }
+        if isMuted != session.isMuted { isMuted = session.isMuted }
+        if abs(volume - session.volume) > 0.0001 { volume = session.volume }
+        if abs(currentTime - session.currentTime) > 0.0001 { currentTime = session.currentTime }
+        if duration != session.duration { duration = session.duration }
+        if isLive != session.isLive { isLive = session.isLive }
+        if canControl != session.canControl { canControl = session.canControl }
+    }
+
+    public func reset() {
+        if !title.isEmpty { title = "" }
+        if isPlaying { isPlaying = false }
+        if isMuted { isMuted = false }
+        if volume != 1.0 { volume = 1.0 }
+        if currentTime != 0 { currentTime = 0 }
+        if duration != nil { duration = nil }
+        if isLive { isLive = false }
+        if !canControl { canControl = true }
+    }
+}
+
+/// A127 Hotspot #12: App-wide observable Low Power Mode, thermal state, and window occlusion state.
+@MainActor
+@Observable
+public final class AppPowerState {
+    public private(set) var isLowPowerModeEnabled: Bool
+    public private(set) var thermalState: ProcessInfo.ThermalState
+    public private(set) var isWindowOccluded: Bool = false
+    public private(set) var isWindowMiniaturized: Bool = false
+
+    public init(
+        isLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+        thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    ) {
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+        self.thermalState = thermalState
+    }
+
+    public var isEffectivelyHidden: Bool {
+        isWindowOccluded || isWindowMiniaturized
+    }
+
+    public var shouldReduceDecorativeWork: Bool {
+        isLowPowerModeEnabled || isEffectivelyHidden || thermalState == .serious || thermalState == .critical
+    }
+
+    public func updateLowPowerMode(_ enabled: Bool) {
+        guard isLowPowerModeEnabled != enabled else { return }
+        isLowPowerModeEnabled = enabled
+    }
+
+    public func updateThermalState(_ state: ProcessInfo.ThermalState) {
+        guard thermalState != state else { return }
+        thermalState = state
+    }
+
+    public func updateWindowOccluded(_ occluded: Bool) {
+        guard isWindowOccluded != occluded else { return }
+        isWindowOccluded = occluded
+    }
+
+    public func updateWindowMiniaturized(_ miniaturized: Bool) {
+        guard isWindowMiniaturized != miniaturized else { return }
+        isWindowMiniaturized = miniaturized
     }
 }

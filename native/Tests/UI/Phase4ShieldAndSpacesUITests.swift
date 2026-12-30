@@ -11,6 +11,7 @@ final class Phase4ShieldAndSpacesUITests: XCTestCase {
         let engines = createdEngines
         createdEngines.removeAll()
         for engine in engines {
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
         try await super.tearDown()
@@ -23,7 +24,11 @@ final class Phase4ShieldAndSpacesUITests: XCTestCase {
         }
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let tabStore = TabStore(spaces: disposableSpaces, activeSpaceID: disposableSpaces[0].id)
-        let engine = BrowserEngine(runtime: runtime, tabStore: tabStore)
+        let engine = BrowserEngine(
+            runtime: runtime,
+            tabStore: tabStore,
+            registry: EphemeralUITestWebViewRegistry()
+        )
         createdEngines.append(engine)
         return engine
     }

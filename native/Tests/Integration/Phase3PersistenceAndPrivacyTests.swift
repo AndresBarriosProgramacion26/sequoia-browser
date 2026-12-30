@@ -375,21 +375,24 @@ final class Phase3PersistenceAndPrivacyTests: XCTestCase {
         }
 
         // Step 2: Stop operations, drain persistence, tear down WebViews, close engine storage,
-        // and remove tracked persistent stores.
+        // and clear/remove ONLY actually tracked persistent stores (never instantiate unused Space UUIDs).
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var trackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
-            for spaceID in disposableSpaceIDs {
+            let engineTrackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            trackedStoreIDs.formUnion(engineTrackedIDs)
+            for spaceID in engineTrackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
             }
             await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 3: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 3: Drain RunLoop and ensure only actually-tracked disposable stores are removed.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in trackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 

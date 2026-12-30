@@ -359,10 +359,20 @@ public struct AddressBarView: View {
                     focusRequestID: focusRequestID,
                     isFocused: $isFocused,
                     onSubmit: { submitted in
-                        engine.navigate(input: submitted)
+                        engine.requestNavigate(input: submitted)
                     }
                 )
                 .frame(maxWidth: .infinity)
+
+                if let captureDescriptor = MediaCaptureIndicatorDescriptor.resolve(for: activeTab) {
+                    MediaCaptureIndicatorButton(
+                        descriptor: captureDescriptor,
+                        isDark: isDark,
+                        compact: compact
+                    ) {
+                        engine.stopActiveMediaCapture()
+                    }
+                }
 
                 if !activeTab.isStartPage && !activeTab.isPrivate {
                     Button {
@@ -615,6 +625,7 @@ public struct TabGlyphView: View {
             }
         }
         .frame(width: size, height: size)
+        .opacity(tab.isHibernated ? 0.55 : 1.0)
         .accessibilityHidden(true)
     }
 }
@@ -898,27 +909,122 @@ public struct DownloadsTriggerButton: View {
     }
 
     public var body: some View {
-        if engine.hasActiveDownloads || !engine.downloads.isEmpty {
+        // A127 Hotspot #10: Read coarse booleans instead of observing `downloads` byte-count mutations per chunk.
+        let hasActive = engine.downloadManager.hasActiveDownloads
+        let hasAny = engine.downloadManager.hasAnyDownloads
+        if hasActive || hasAny {
             let accent = engine.settings.paletteID.tokens.accent(isDark: isDark)
             let isPrivate = engine.activeTab.isPrivate
-            let helpLabel = engine.hasActiveDownloads
+            let helpLabel = hasActive
                 ? (isPrivate ? "Private Downloads (In Progress)" : "Downloads (In Progress)")
                 : (isPrivate ? "Private Downloads" : "Downloads")
-            let a11yLabel = engine.hasActiveDownloads
+            let a11yLabel = hasActive
                 ? (isPrivate ? "Private downloads in progress" : "Downloads in progress")
                 : (isPrivate ? "Open Private Downloads" : "Open Downloads")
 
             ChromeIconButton(
-                systemName: engine.hasActiveDownloads ? "arrow.down.circle.fill" : "arrow.down.circle",
+                systemName: hasActive ? "arrow.down.circle.fill" : "arrow.down.circle",
                 size: size,
                 iconSize: 12.5,
                 isDark: isDark,
-                tintOverride: engine.hasActiveDownloads ? accent : nil,
+                tintOverride: hasActive ? accent : nil,
                 helpText: helpLabel,
                 accessibilityLabelText: a11yLabel,
                 accessibilityID: "sequoia.chrome.downloads",
                 action: action
             )
         }
+    }
+}
+
+// MARK: - Active Camera / Microphone Capture Indicator (A94)
+
+public struct MediaCaptureIndicatorDescriptor: Sendable, Equatable {
+    public let isCameraActive: Bool
+    public let isMicrophoneActive: Bool
+    public let helpText: String
+    public let accessibilityLabel: String
+
+    public static func resolve(for tab: BrowserTab) -> MediaCaptureIndicatorDescriptor? {
+        guard tab.isCapturingCamera || tab.isCapturingMicrophone else {
+            return nil
+        }
+        let label: String
+        switch (tab.isCapturingCamera, tab.isCapturingMicrophone) {
+        case (true, true):
+            label = "Camera and Microphone active"
+        case (true, false):
+            label = "Camera active"
+        case (false, true):
+            label = "Microphone active"
+        case (false, false):
+            return nil
+        }
+        return MediaCaptureIndicatorDescriptor(
+            isCameraActive: tab.isCapturingCamera,
+            isMicrophoneActive: tab.isCapturingMicrophone,
+            helpText: "\(label) — click to stop",
+            accessibilityLabel: "\(label). Activate to stop media capture"
+        )
+    }
+}
+
+@MainActor
+public struct MediaCaptureIndicatorButton: View {
+    public static let accessibilityIdentifier = "sequoia.addressBar.captureIndicator"
+
+    public let descriptor: MediaCaptureIndicatorDescriptor
+    public let isDark: Bool
+    public let compact: Bool
+    public let onStopCapture: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        descriptor: MediaCaptureIndicatorDescriptor,
+        isDark: Bool,
+        compact: Bool = false,
+        onStopCapture: @escaping () -> Void
+    ) {
+        self.descriptor = descriptor
+        self.isDark = isDark
+        self.compact = compact
+        self.onStopCapture = onStopCapture
+    }
+
+    public var body: some View {
+        let tintColor: Color = descriptor.isCameraActive
+            ? Color(hex: isDark ? "#F87171" : "#DC2626")
+            : Color(hex: isDark ? "#FBBF24" : "#D97706")
+
+        Button(action: onStopCapture) {
+            HStack(spacing: 3) {
+                if descriptor.isCameraActive {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: compact ? 8.5 : 9, weight: .semibold))
+                }
+                if descriptor.isMicrophoneActive {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: compact ? 8.5 : 9, weight: .semibold))
+                }
+            }
+            .foregroundStyle(tintColor)
+            .padding(.horizontal, compact ? 4.5 : 5.5)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tintColor.opacity(isHovered ? (isDark ? 0.28 : 0.20) : (isDark ? 0.18 : 0.12)))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(tintColor.opacity(0.35), lineWidth: 0.75)
+            )
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(descriptor.helpText)
+        .accessibilityLabel(descriptor.accessibilityLabel)
+        .accessibilityIdentifier(Self.accessibilityIdentifier)
     }
 }

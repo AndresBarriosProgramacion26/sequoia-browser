@@ -212,6 +212,9 @@ private struct Phase6AllFivePalettesShowcaseView: View {
 @MainActor
 final class Phase6StabilityAndVisualAuditTests: XCTestCase {
     private var fixtures: FixtureEnvironment?
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
+
     private var testWindows: [NSWindow] = []
     private var containerView: WebViewContainerView?
     private var activeEngines: [BrowserEngine] = []
@@ -264,25 +267,30 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
             controller.shutdown()
         }
 
-        // Step 3: Shut down engines, clear disposable website data, close engine storage,
-        // and remove tracked persistent WKWebsiteDataStores.
+        // Step 3: Clear website data ONLY for tracked persistent stores actually instantiated,
+        // shut down engines, close engine storage, and remove only non-shared tracked stores.
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var nonSharedTrackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
             engine.dismissFloatingVideo(pauseSource: true)
             engine.onWebMediaSnapshot = nil
             engine.onWebMediaCleared = nil
-            for spaceID in disposableSpaceIDs {
+            engine.onActiveBrowsingIdentityChanged = nil
+            let trackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            for spaceID in trackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
+                if !Self.sharedDisposableSpaceIDs.contains(spaceID) {
+                    nonSharedTrackedStoreIDs.insert(spaceID)
+                }
             }
             await engine.shutdownAndCloseStorage()
-            await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 4: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 4: Remove any non-shared tracked disposable WKWebsiteDataStore identifiers.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in nonSharedTrackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -318,7 +326,7 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p6-30-tabs-recovery")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         XCTAssertEqual(spaces.count, 3)
         XCTAssertTrue(
             BrowserSpace.productionSeedIDs.isDisjoint(with: Set(spaces.map(\.id))),
@@ -571,7 +579,7 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p6-legacy-v1-to-v4")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
 
-        let baseSeeds = BrowserSpace.makeDisposableTestSeeds()
+        let baseSeeds = Self.sharedDisposableSpaces
         let customSpace = BrowserSpace(
             id: UUID(),
             name: "Research Legacy",
@@ -791,7 +799,7 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
 
     func testPhase6CompleteKeyboardContractAndFocusInvariants() async throws {
         let env = try await resolveFixtures()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engID = spaces[0].id
         let designID = spaces[1].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: engID)
@@ -1134,14 +1142,14 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
                 isPrivate: false,
                 globalEnabled: true,
                 isSitePaused: false,
-                blockerStatus: .active(ruleCount: 128, version: "1.0.0", usingFallback: false),
+                blockerStatus: .active(ruleCount: 180, version: "1.1.0", usingFallback: false),
                 isApplyingToCurrentTab: true
             )
             let ruleSummary = ContentBlockerRuleSummary(
-                identifier: "local.sequoia.browser.content-blocker.default.9d141a28",
-                version: "1.0.0",
-                ruleCount: 128,
-                sha256: "9d141a283fc53a970bd824019a4fe51f1e6f39551c4076fd454da4f26931f2da",
+                identifier: "local.sequoia.browser.content-blocker.default.258bef19",
+                version: "1.1.0",
+                ruleCount: 180,
+                sha256: "258bef19fdd87d7ed78a95a7418a38edaead067446e8f4cbea80c38d417161d0",
                 usingFallback: false,
                 compiledFromCache: true
             )
@@ -1443,13 +1451,13 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
         architecture: TabArchitecture,
         startAmbientMusic: Bool
     ) -> (BrowserEngine, MusicController) {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engID = spaces[0].id
         var settings = BrowserSettings.default
         settings.theme = theme
         settings.tabArchitecture = architecture
         settings.paletteID = .macosBlue
-        let blocker = NoOpContentBlocker(status: .active(ruleCount: 128, version: "1.0.0", usingFallback: false))
+        let blocker = NoOpContentBlocker(status: .active(ruleCount: 180, version: "1.1.0", usingFallback: false))
         let engine = makeDisposableEngine(
             spaces: spaces,
             activeSpaceID: engID,
@@ -1482,6 +1490,10 @@ final class Phase6StabilityAndVisualAuditTests: XCTestCase {
             commandDispatcher: engine,
             enableSystemNowPlaying: false
         )
+        music.setAuthorizedBrowsingIdentity(engine.activeTab.identity)
+        engine.onActiveBrowsingIdentityChanged = { [weak music] identity in
+            music?.setAuthorizedBrowsingIdentity(identity)
+        }
         if startAmbientMusic {
             music.selectAmbientPreset(index: 0)
         }

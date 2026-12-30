@@ -18,8 +18,6 @@ public struct MusicPlayerPopoverView: View {
     public let onAddLocalMusic: (() -> Void)?
 
     @State private var selectedQueueTab: MusicSourceKind = .ambient
-    @State private var isScrubbing: Bool = false
-    @State private var scrubPreviewSeconds: Double = 0
     @State private var hoveredRowID: String?
     @State private var isPlayButtonHovered: Bool = false
     @State private var isCloseHovered: Bool = false
@@ -66,10 +64,6 @@ public struct MusicPlayerPopoverView: View {
         RoundedRectangle(cornerRadius: radius.dialogCornerRadius, style: .continuous)
     }
 
-    private var displayedCurrentTime: Double {
-        isScrubbing ? scrubPreviewSeconds : controller.currentTimeSeconds
-    }
-
     private var activeErrorOrUnavailableBanner: String? {
         if let err = controller.lastPlaybackError, !err.isEmpty {
             return err
@@ -110,8 +104,12 @@ public struct MusicPlayerPopoverView: View {
                             .padding(.top, 12)
                     }
 
-                    timelineSection
-                        .padding(.top, 18)
+                    MusicPlayerTimelineLeafView(
+                        controller: controller,
+                        accentColor: accentColor,
+                        mutedTextColor: theme.textMuted
+                    )
+                    .padding(.top, 18)
 
                     transportRow
                         .padding(.top, 14)
@@ -154,9 +152,19 @@ public struct MusicPlayerPopoverView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             selectedQueueTab = controller.activeSource
+            controller.registerProgressUIConsumer()
+        }
+        .onDisappear {
+            controller.unregisterProgressUIConsumer()
         }
         .onChange(of: controller.activeSource) { _, newSource in
             selectedQueueTab = newSource
+        }
+        .onChange(of: controller.activeBrowsingIdentity) { _, _ in
+            hoveredRowID = nil
+            if selectedQueueTab == .webMedia && controller.orderedWebMediaTabs.isEmpty {
+                selectedQueueTab = controller.activeSource
+            }
         }
         .onKeyPress(.escape) {
             onClose()
@@ -301,70 +309,6 @@ public struct MusicPlayerPopoverView: View {
         )
     }
 
-    // MARK: - Timeline Scrubber & Tabular Timestamps
-
-    private var timelineSection: some View {
-        let canSeek = controller.canSeekActiveSource
-        let maxDuration = max(1.0, controller.durationSeconds ?? 1.0)
-        let sliderBinding = Binding<Double>(
-            get: {
-                guard canSeek else { return 0 }
-                return min(maxDuration, max(0, displayedCurrentTime))
-            },
-            set: { newValue in
-                guard canSeek else { return }
-                scrubPreviewSeconds = newValue
-                if !isScrubbing {
-                    controller.seek(to: newValue)
-                }
-            }
-        )
-
-        return VStack(spacing: 6) {
-            Slider(
-                value: sliderBinding,
-                in: 0...maxDuration,
-                onEditingChanged: { editing in
-                    guard canSeek else { return }
-                    isScrubbing = editing
-                    if !editing {
-                        controller.seek(to: scrubPreviewSeconds)
-                    }
-                }
-            )
-            .tint(accentColor)
-            .controlSize(.mini)
-            .disabled(!canSeek)
-            .opacity(canSeek ? 1.0 : 0.42)
-            .accessibilityLabel("Track progress")
-            .accessibilityValue(
-                canSeek
-                    ? "\(MusicTimeFormatter.formatDuration(displayedCurrentTime)) of \(MusicTimeFormatter.formatOptionalDuration(controller.durationSeconds))"
-                    : (controller.isIndefiniteStream ? "Live stream" : "Seeking unavailable")
-            )
-
-            HStack {
-                Text(MusicTimeFormatter.formatDuration(displayedCurrentTime))
-                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.textMuted)
-
-                Spacer()
-
-                Text(
-                    MusicTimeFormatter.formatRemaining(
-                        current: displayedCurrentTime,
-                        duration: controller.durationSeconds,
-                        isLive: controller.isIndefiniteStream
-                    )
-                )
-                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(theme.textMuted)
-            }
-        }
-    }
-
     // MARK: - Transport Row
 
     private var transportRow: some View {
@@ -418,7 +362,11 @@ public struct MusicPlayerPopoverView: View {
                 .accessibilityIdentifier("sequoia.music.prev")
 
                 Button {
-                    controller.togglePlayPause()
+                    if controller.activeSource == .webMedia {
+                        Task { await controller.togglePlayPauseAsync() }
+                    } else {
+                        controller.togglePlayPause()
+                    }
                 } label: {
                     ZStack {
                         Circle()
@@ -767,5 +715,116 @@ public struct MusicPlayerPopoverView: View {
         }
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isCurrent)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isHovered)
+    }
+}
+
+/// Isolated timeline leaf view so 1 Hz playback progress updates never re-diff hero artwork,
+/// transport controls, or Up Next queue rows (Hotspots #2 & #5).
+@MainActor
+private struct MusicPlayerTimelineLeafView: View {
+    @Environment(AppPowerState.self) private var appPowerState: AppPowerState?
+
+    let controller: MusicController
+    let accentColor: Color
+    let mutedTextColor: Color
+
+    @State private var isScrubbing: Bool = false
+    @State private var scrubPreviewSeconds: Double = 0
+
+    private var displayedCurrentTime: Double {
+        if isScrubbing {
+            return scrubPreviewSeconds
+        }
+        if controller.activeSource == .ambient {
+            return controller.liveAmbientElapsedSeconds()
+        }
+        return controller.currentTimeSeconds
+    }
+
+    private var shouldRunAmbientTimeline: Bool {
+        controller.activeSource == .ambient
+            && controller.isPlaying
+            && !(appPowerState?.isEffectivelyHidden ?? false)
+    }
+
+    var body: some View {
+        let canSeek = controller.canSeekActiveSource
+        let maxDuration = max(1.0, controller.durationSeconds ?? 1.0)
+        let sliderBinding = Binding<Double>(
+            get: {
+                guard canSeek else { return 0 }
+                return min(maxDuration, max(0, displayedCurrentTime))
+            },
+            set: { newValue in
+                guard canSeek else { return }
+                scrubPreviewSeconds = newValue
+                if !isScrubbing {
+                    controller.seek(to: newValue)
+                }
+            }
+        )
+
+        VStack(spacing: 6) {
+            Slider(
+                value: sliderBinding,
+                in: 0...maxDuration,
+                onEditingChanged: { editing in
+                    guard canSeek else { return }
+                    isScrubbing = editing
+                    if !editing {
+                        let targetSeconds = scrubPreviewSeconds
+                        if controller.activeSource == .webMedia {
+                            Task { await controller.seekAsync(to: targetSeconds) }
+                        } else {
+                            controller.seek(to: targetSeconds)
+                        }
+                    }
+                }
+            )
+            .tint(accentColor)
+            .controlSize(.mini)
+            .disabled(!canSeek)
+            .opacity(canSeek ? 1.0 : 0.42)
+            .accessibilityLabel("Track progress")
+            .accessibilityValue(
+                canSeek
+                    ? "\(MusicTimeFormatter.formatDuration(displayedCurrentTime)) of \(MusicTimeFormatter.formatOptionalDuration(controller.durationSeconds))"
+                    : (controller.isIndefiniteStream ? "Live stream" : "Seeking unavailable")
+            )
+
+            HStack {
+                elapsedTimeLabel
+
+                Spacer()
+
+                Text(
+                    MusicTimeFormatter.formatRemaining(
+                        current: displayedCurrentTime,
+                        duration: controller.durationSeconds,
+                        isLive: controller.isIndefiniteStream
+                    )
+                )
+                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(mutedTextColor)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var elapsedTimeLabel: some View {
+        if shouldRunAmbientTimeline {
+            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+                Text(MusicTimeFormatter.formatDuration(controller.liveAmbientElapsedSeconds()))
+                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(mutedTextColor)
+            }
+        } else {
+            Text(MusicTimeFormatter.formatDuration(displayedCurrentTime))
+                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(mutedTextColor)
+        }
     }
 }

@@ -46,6 +46,9 @@ public final class LocalAudioPlayer {
         return types
     }
 
+    /// A127 Hotspot #2: Periodic progress ticks run at 1 Hz (never 4 Hz) and only while progress UI is visible.
+    public static let periodicTimeObserverIntervalSeconds: Double = 1.0
+
     public var onTimeUpdate: ((Double) -> Void)?
     public var onDurationUpdate: ((Double?) -> Void)?
     public var onPlaybackEnded: (() -> Void)?
@@ -53,6 +56,8 @@ public final class LocalAudioPlayer {
 
     public private(set) var loadedTrackID: UUID?
     public private(set) var isPlaying: Bool = false
+    public private(set) var isProgressUpdatesEnabled: Bool = true
+    public var isTimeObserverInstalled: Bool { timeObserverToken != nil }
 
     private let player: AVPlayer
     private var timeObserverToken: Any?
@@ -267,6 +272,29 @@ public final class LocalAudioPlayer {
         player.isMuted = isMuted
     }
 
+    /// A127 Hotspot #2: Suspends the periodic AVPlayer time observer when no progress UI is visible
+    /// or the window is occluded, and re-attaches + immediately resyncs `player.currentTime()` when visible.
+    public func setProgressUpdatesEnabled(_ enabled: Bool) {
+        guard isProgressUpdatesEnabled != enabled else {
+            if enabled && player.currentItem != nil && timeObserverToken == nil {
+                installPeriodicTimeObserverIfNeeded()
+            }
+            return
+        }
+        isProgressUpdatesEnabled = enabled
+        if enabled {
+            if player.currentItem != nil {
+                installPeriodicTimeObserverIfNeeded()
+                let seconds = CMTimeGetSeconds(player.currentTime())
+                if seconds.isFinite, !seconds.isNaN {
+                    onTimeUpdate?(max(0, seconds))
+                }
+            }
+        } else {
+            removePeriodicTimeObserver()
+        }
+    }
+
     public func shutdown() {
         stop()
         onTimeUpdate = nil
@@ -308,16 +336,30 @@ public final class LocalAudioPlayer {
 
     // MARK: - Observers
 
-    private func installObservers(for item: AVPlayerItem, trackTitle: String) {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+    private func installPeriodicTimeObserverIfNeeded() {
+        guard isProgressUpdatesEnabled, player.currentItem != nil, timeObserverToken == nil else {
+            return
+        }
+        let interval = CMTime(seconds: Self.periodicTimeObserverIntervalSeconds, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            let seconds = CMTimeGetSeconds(time)
-            guard seconds.isFinite, !seconds.isNaN else { return }
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
+                let seconds = CMTimeGetSeconds(time)
+                guard seconds.isFinite, !seconds.isNaN else { return }
                 self.onTimeUpdate?(max(0, seconds))
             }
         }
+    }
+
+    private func removePeriodicTimeObserver() {
+        if let token = timeObserverToken {
+            player.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
+    }
+
+    private func installObservers(for item: AVPlayerItem, trackTitle: String) {
+        installPeriodicTimeObserverIfNeeded()
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -369,10 +411,7 @@ public final class LocalAudioPlayer {
     }
 
     private func teardownCurrentItemObservers() {
-        if let token = timeObserverToken {
-            player.removeTimeObserver(token)
-            timeObserverToken = nil
-        }
+        removePeriodicTimeObserver()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil

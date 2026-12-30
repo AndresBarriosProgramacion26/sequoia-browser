@@ -317,6 +317,9 @@ private struct StubFileUploadChooser: FileUploadChoosing, Sendable {
 
 @MainActor
 final class Phase3WebKitFeaturesTests: XCTestCase {
+    private static let sharedDisposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs = Set(sharedDisposableSpaces.map(\.id))
+
     private var registriesToCleanup: [WebViewRegistry] = []
     private var enginesToShutdown: [BrowserEngine] = []
 
@@ -329,7 +332,10 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         let registries = registriesToCleanup
         registriesToCleanup.removeAll()
         for registry in registries {
-            await registry.removeAllTrackedPersistentStores()
+            let nonSharedIDs = registry.trackedPersistentStoreIdentifiers.subtracting(Self.sharedDisposableSpaceIDs)
+            for spaceID in nonSharedIDs {
+                await registry.removePersistentStore(forSpace: spaceID)
+            }
         }
         try await super.tearDown()
     }
@@ -497,9 +503,12 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
 
         // Cancellation returns nil once
-        let cancelEngine = BrowserEngine(
-            runtime: runtime,
-            fileUploadChooser: StubFileUploadChooser(result: nil)
+        let cancelEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces),
+                fileUploadChooser: StubFileUploadChooser(result: nil)
+            )
         )
         var cancelCallCount = 0
         var cancelValue: [URL]? = [URL(fileURLWithPath: "/tmp/sentinel")]
@@ -520,9 +529,12 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
         // Selection returns chosen URLs once
         let pickedURL = URL(fileURLWithPath: "/tmp/upload-fixture.txt")
-        let selectEngine = BrowserEngine(
-            runtime: runtime,
-            fileUploadChooser: StubFileUploadChooser(result: [pickedURL])
+        let selectEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces),
+                fileUploadChooser: StubFileUploadChooser(result: [pickedURL])
+            )
         )
         var selectCallCount = 0
         var selectedURLs: [URL]?
@@ -542,9 +554,12 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         XCTAssertEqual(selectedURLs, [pickedURL])
 
         // Closing the tab while upload panel is pending cancels cleanly and completes strictly once with nil.
-        let closingEngine = BrowserEngine(
-            runtime: runtime,
-            fileUploadChooser: StubFileUploadChooser(result: [pickedURL], delayNanoseconds: 5_000_000_000)
+        let closingEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces),
+                fileUploadChooser: StubFileUploadChooser(result: [pickedURL], delayNanoseconds: 5_000_000_000)
+            )
         )
         let tabID = closingEngine.activeTabID
         var closeCallCount = 0
@@ -565,7 +580,12 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testFindInPageAndZoomControls() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let engine = BrowserEngine(runtime: runtime)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces)
+            )
+        )
 
         // Start Page: Find bar opens/updates safely without fabricating matches.
         XCTAssertFalse(engine.findState.isPresented)
@@ -604,16 +624,18 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
         await storage.setRecoveryNotice(recoveryNotice)
 
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let disposableSpaces = Self.sharedDisposableSpaces
         let engineeringSpaceID = disposableSpaces[0].id
         let designSpaceID = disposableSpaces[1].id
 
         let sourceRegistry = makeTrackedRegistry(runtime: runtime)
-        let sourceEngine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: disposableSpaces),
-            registry: sourceRegistry,
-            storage: storage
+        let sourceEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: disposableSpaces),
+                registry: sourceRegistry,
+                storage: storage
+            )
         )
 
         // Engineering: pinned loopback URL, Start Page, and another loopback URL (zero public internet requests).
@@ -662,11 +684,13 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
         // Restore into a brand-new engine & registry.
         let restoredRegistry = makeTrackedRegistry(runtime: runtime)
-        let restoredEngine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: disposableSpaces),
-            registry: restoredRegistry,
-            storage: storage
+        let restoredEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: disposableSpaces),
+                registry: restoredRegistry,
+                storage: storage
+            )
         )
         await restoredEngine.restoreSession()
 
@@ -694,7 +718,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testPrivateSearchBypassesStorageAndClosingLastPrivateTabPurgesPrivateDownloads() async {
         let storage = RecordingPhase3Storage()
-        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        let disposableSpaces = Self.sharedDisposableSpaces
         let engineeringSpaceID = disposableSpaces[0].id
         await storage.setInitialBookmarks([
             BookmarkRecord(
@@ -707,14 +731,16 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let engine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: disposableSpaces),
-            registry: registry,
-            storage: storage,
-            destinationChooser: StubDestinationChooser { name, _ in
-                FileManager.default.temporaryDirectory.appendingPathComponent("priv-test-\(UUID().uuidString)-\(name)")
-            }
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: disposableSpaces),
+                registry: registry,
+                storage: storage,
+                destinationChooser: StubDestinationChooser { name, _ in
+                    FileManager.default.temporaryDirectory.appendingPathComponent("priv-test-\(UUID().uuidString)-\(name)")
+                }
+            )
         )
         await engine.refreshSpaceMetadata()
 
@@ -747,7 +773,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testScopedDataClearingProtectsBookmarksByDefaultAndReportsPartialFailure() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceA = spaces[0].id
         await storage.setInitialBookmarks([
             BookmarkRecord(id: 1, spaceID: spaceA, title: "Saved Doc", url: "http://127.0.0.1:1/doc"),
@@ -755,11 +781,13 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let engine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: spaces),
-            registry: registry,
-            storage: storage
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
         )
         await engine.refreshSpaceMetadata()
         XCTAssertEqual(engine.bookmarksForActiveSpace.count, 1)
@@ -788,7 +816,13 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     func testAuthSecretPersistenceBlocksExternalHandoffAndCustomSearchValidation() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let engine = BrowserEngine(runtime: runtime, registry: registry)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces),
+                registry: registry
+            )
+        )
 
         // A06/A45/A63: Auth-callback URL cannot be bookmarked, favorited, shared as pin, persisted in snapshot, or handed off externally.
         let authURL = "https://example.org/oauth/callback?code=topsecret123"
@@ -831,14 +865,16 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testTransientFindAndRejectionResetOnTabSwitchAndEmptyFavoriteRebuild() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let engine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: spaces),
-            registry: registry,
-            storage: storage
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: registry,
+                storage: storage
+            )
         )
 
         // A16: Switching tabs dismisses Find bar and clears transient rejection banner.
@@ -876,7 +912,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testDownloadScopedActivityInterruptedReconciliationCancelDuringSavePanelAndMissingFileError() async throws {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceA = spaces[0].id
         let spaceB = spaces[1].id
         let privateSessionID = UUID()
@@ -965,15 +1001,17 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testLocalOnlyPinSurvivesSessionRestoreAndBootstrapGatesEarlyWrites() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
 
         let sourceRegistry = makeTrackedRegistry(runtime: runtime)
-        let sourceEngine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: spaces),
-            registry: sourceRegistry,
-            storage: storage
+        let sourceEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: sourceRegistry,
+                storage: storage
+            )
         )
         let localPinTab = sourceEngine.openNewTab(
             in: .space(spaces[0].id),
@@ -986,12 +1024,14 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
         // A03/A14: Starting with `.initializing` and calling `bootstrapStorageAndRestoreSession()` restores local pin cleanly!
         let restoredRegistry = makeTrackedRegistry(runtime: runtime)
-        let restoredEngine = BrowserEngine(
-            runtime: runtime,
-            tabStore: TabStore(spaces: spaces),
-            registry: restoredRegistry,
-            storage: storage,
-            initialStorageState: .initializing
+        let restoredEngine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: spaces),
+                registry: restoredRegistry,
+                storage: storage,
+                initialStorageState: .initializing
+            )
         )
         XCTAssertEqual(restoredEngine.storageAvailabilityState, .initializing)
         await restoredEngine.bootstrapStorageAndRestoreSession()
@@ -1005,7 +1045,13 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     func testBlankOAuthPopupsWithEmptyURLAndAboutBlankStayLiveOutsideStartPage() {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let engine = BrowserEngine(runtime: runtime, registry: registry)
+        let engine = track(
+            BrowserEngine(
+                runtime: runtime,
+                tabStore: TabStore(spaces: Self.sharedDisposableSpaces),
+                registry: registry
+            )
+        )
 
         let opener = engine.openNewTab(url: URL(string: "http://127.0.0.1:1/oauth-opener")!, title: "Opener")
         let openerConfig = registry.makeWebViewConfiguration(for: opener.identity)
@@ -1063,7 +1109,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA65SiteDataClearPreservesSavedTabsPinsSelectionAsLazyAndStripsAuthSecrets() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
@@ -1137,7 +1183,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA66SingleSpaceClearWithSavedTabsNeverDeletesGlobalPinsOrOtherSpaces() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let readingSpace = spaces[2].id
@@ -1196,7 +1242,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     func testA68ScopedWriteInvalidationPreservesUnrelatedSpaceAndCategoryWrites() async throws {
         let storage = RecordingPhase3Storage()
         await storage.setDelays(bookmarkWriteNs: 40_000_000)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
@@ -1249,7 +1295,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA69FailedSessionReadSetsFailedStatusAndBlocksSessionOverwrites() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let savedTab = SavedTabRecord(
             id: UUID(),
             spaceID: spaces[0].id,
@@ -1303,7 +1349,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA70PreRestoreActivityAndPrivateTabsSurviveDelayedBootstrapAndRetry() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let restoredSavedTab = SavedTabRecord(
@@ -1365,7 +1411,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     func testA71SpaceSwitchDuringDelayedClearTargetsOriginallyConfirmedSpace() async {
         let storage = RecordingPhase3Storage()
         await storage.setDelays(clearSpaceNs: 60_000_000)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
@@ -1407,7 +1453,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA72PostClearSnapshotOrMetadataFailureReportsPartialSuccessNeverComplete() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
@@ -1441,7 +1487,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     }
 
     func testA73PrepareForTerminationReportsSucceededFailedTimedOutAndDegradedStorage() async {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
 
         // 1. Succeeded
@@ -1519,7 +1565,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA78HistoryClearingClearsTargetSpaceClosedTabsAndAllBrowsingDataClearsAllSpaces() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
@@ -1584,7 +1630,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA79ClosingAuthCallbackOrCredentialTabInEngineDoesNotLeakToReopenableClosedTabs() {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
@@ -1640,7 +1686,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA80FailedBookmarkFavoriteAndDownloadPersistenceSupportsExplicitRetryAndDiscard() async throws {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
@@ -1763,7 +1809,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA81ReloadAndHardReloadOnUnloadedLazyTabCreatesFreshWebViewAndNavigates() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
@@ -1843,7 +1889,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
 
     func testA82SiteDataOnlyClearingPreservesClosedTabUndoStacksAcrossSpaces() async {
         let storage = RecordingPhase3Storage()
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engSpace = spaces[0].id
         let designSpace = spaces[1].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
@@ -1966,7 +2012,7 @@ final class Phase3WebKitFeaturesTests: XCTestCase {
     func testP6WebViewConfigurationEnablesSecurityHardeningDefaultsWithoutUASpoofing() async {
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
         let registry = makeTrackedRegistry(runtime: runtime)
-        let disposableSpaceID = UUID()
+        let disposableSpaceID = Self.sharedDisposableSpaces[0].id
         let privateSessionID = UUID()
 
         let spaceConfig = registry.makeWebViewConfiguration(for: .space(disposableSpaceID))

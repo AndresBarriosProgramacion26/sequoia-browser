@@ -169,6 +169,13 @@
   },
   {
     "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?indexexchange\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
       "url-filter": "^https?://([^/]+\\.)?revcontent\\.com[:/]",
       "load-type": ["third-party"]
     },
@@ -281,6 +288,104 @@
   },
   {
     "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?doubleverify\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?adsafeprotected\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?iasds01\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?flashtalking\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?serving-sys\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?sizmek\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?innovid\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?mathtag\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?rfihub\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?eyeota\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?yieldlab\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?kargo\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?connatix\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?nativo\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
       "url-filter": "^https?://([^/]+\\.)?google-analytics\\.com[:/]",
       "load-type": ["third-party"]
     },
@@ -296,6 +401,13 @@
   {
     "trigger": {
       "url-filter": "^https?://([^/]+\\.)?hotjar\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?hotjar\\.io[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -407,7 +519,28 @@
   },
   {
     "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?browser-intake-datadoghq\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?browser-intake-datadoghq\\.eu[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
       "url-filter": "^https?://([^/]+\\.)?heapanalytics\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?posthog\\.com[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -491,7 +624,28 @@
   },
   {
     "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?pixel\\.facebook\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?an\\.facebook\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
       "url-filter": "^https?://([^/]+\\.)?analytics\\.tiktok\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?business-api\\.tiktok\\.com[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -506,6 +660,13 @@
   {
     "trigger": {
       "url-filter": "^https?://([^/]+\\.)?static\\.ads-twitter\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?analytics\\.twitter\\.com[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -555,6 +716,13 @@
   {
     "trigger": {
       "url-filter": "^https?://([^/]+\\.)?tr\\.snapchat\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?sc-static\\.net[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -659,7 +827,91 @@
   },
   {
     "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?lr-ingest\\.io[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?lr-in\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
       "url-filter": "^https?://([^/]+\\.)?pendo\\.io[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?hs-analytics\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?hs-banner\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?hsadspixel\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?marketo\\.net[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?mktoresp\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?pardot\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?rudderlabs\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?permutive\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?id5-sync\\.com[:/]",
+      "load-type": ["third-party"]
+    },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?liadm\\.com[:/]",
       "load-type": ["third-party"]
     },
     "action": { "type": "block" }
@@ -776,7 +1028,12 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -798,7 +1055,12 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -820,7 +1082,12 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -842,7 +1109,66 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
+      ]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "[data-ad-unit]"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "unless-domain": [
+        "*accounts.google.com",
+        "*mail.google.com",
+        "*gemini.google.com",
+        "*drive.google.com",
+        "*docs.google.com",
+        "*sheets.google.com",
+        "*slides.google.com",
+        "*calendar.google.com",
+        "*photos.google.com",
+        "*meet.google.com",
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
+      ]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "[data-google-query-id]"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "unless-domain": [
+        "*accounts.google.com",
+        "*mail.google.com",
+        "*gemini.google.com",
+        "*drive.google.com",
+        "*docs.google.com",
+        "*sheets.google.com",
+        "*slides.google.com",
+        "*calendar.google.com",
+        "*photos.google.com",
+        "*meet.google.com",
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -864,7 +1190,12 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -886,7 +1217,66 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
-        "*github.com"
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
+      ]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": ".outbrain-widget"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "unless-domain": [
+        "*accounts.google.com",
+        "*mail.google.com",
+        "*gemini.google.com",
+        "*drive.google.com",
+        "*docs.google.com",
+        "*sheets.google.com",
+        "*slides.google.com",
+        "*calendar.google.com",
+        "*photos.google.com",
+        "*meet.google.com",
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
+      ]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": ".taboola-widget"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "unless-domain": [
+        "*accounts.google.com",
+        "*mail.google.com",
+        "*gemini.google.com",
+        "*drive.google.com",
+        "*docs.google.com",
+        "*sheets.google.com",
+        "*slides.google.com",
+        "*calendar.google.com",
+        "*photos.google.com",
+        "*meet.google.com",
+        "*maps.google.com",
+        "*github.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com"
       ]
     },
     "action": {
@@ -909,6 +1299,7 @@
         "*calendar.google.com",
         "*photos.google.com",
         "*meet.google.com",
+        "*maps.google.com",
         "*youtube.com",
         "*googlevideo.com",
         "*ytimg.com",
@@ -918,9 +1309,16 @@
         "*apis.google.com",
         "*oauth2.googleapis.com",
         "*www.googleapis.com",
+        "*youtubei.googleapis.com",
         "*clients1.google.com",
         "*clients6.google.com",
-        "*myaccount.google.com"
+        "*myaccount.google.com",
+        "*login.microsoftonline.com",
+        "*login.live.com",
+        "*account.microsoft.com",
+        "*appleid.apple.com",
+        "*idmsa.apple.com",
+        "*github.com"
       ],
       "load-type": ["first-party"]
     },
@@ -953,6 +1351,12 @@
   {
     "trigger": {
       "url-filter": "^https?://([^/]+\\.)?www\\.googleapis\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?youtubei\\.googleapis\\.com[:/]"
     },
     "action": { "type": "ignore-previous-rules" }
   },
@@ -1001,6 +1405,72 @@
   {
     "trigger": {
       "url-filter": "^https?://([^/]+\\.)?ggpht\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?login\\.microsoftonline\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?login\\.live\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?appleid\\.apple\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?idmsa\\.apple\\.com[:/]"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://([^/]+\\.)?github\\.com/login"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/allowed"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/auth/"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://127\\.0\\.0\\.1(:[0-9]+)?/oauth/"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://localhost(:[0-9]+)?/allowed"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://localhost(:[0-9]+)?/auth/"
+    },
+    "action": { "type": "ignore-previous-rules" }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://localhost(:[0-9]+)?/oauth/"
     },
     "action": { "type": "ignore-previous-rules" }
   }

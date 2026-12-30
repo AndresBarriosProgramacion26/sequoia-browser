@@ -325,4 +325,161 @@ final class SequoiaBrowserSmokeTests: XCTestCase {
             XCTAssertEqual(promptCalls, AppTerminationCoordinator.maxRetryAttempts + 2)
         }
     }
+
+    // MARK: - A141 Fail-Closed Runtime Isolation Parsing Tests (Pure Harness — Zero Personal Side Effects)
+
+    func testA141RuntimeDetectFailsClosedOnMalformedMissingDuplicateOrConflictingIsolationOptions() throws {
+        let fakeAppSupport = URL(fileURLWithPath: "/tmp/sequoia-personal-guard", isDirectory: true)
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+
+        func assertFailsClosed(
+            environment: [String: String] = [:],
+            arguments: [String] = ["SequoiaBrowser"],
+            label: String
+        ) {
+            let sid = UUID()
+            let runtime = RuntimeEnvironment.detect(
+                environment: environment,
+                arguments: arguments,
+                hasXCTestClass: false,
+                sessionID: sid
+            )
+            XCTAssertEqual(
+                runtime.mode,
+                .isolatedProfile(sessionID: sid),
+                "A141 [\(label)]: malformed/conflicting isolation request MUST fail closed to ephemeral .isolatedProfile, NEVER .standard"
+            )
+            XCTAssertNotEqual(runtime.mode, .standard, "A141 [\(label)]: must never fall through to .standard")
+            XCTAssertTrue(runtime.isDisposableProfile, "A141 [\(label)]: must remain disposable")
+            XCTAssertNotNil(runtime.isolationValidationError, "A141 [\(label)]: must populate isolationValidationError")
+            let resolvedPath = runtime.storageDirectoryURL(applicationSupportDirectory: fakeAppSupport).standardizedFileURL.path
+            XCTAssertTrue(
+                resolvedPath.hasPrefix(tempRoot),
+                "A141 [\(label)]: resolved storage directory must remain strictly inside temporaryDirectory"
+            )
+            XCTAssertFalse(
+                resolvedPath.hasPrefix(fakeAppSupport.standardizedFileURL.path),
+                "A141 [\(label)]: must never resolve inside Application Support"
+            )
+            XCTAssertNotNil(runtime.preferencesFileURL())
+        }
+
+        // 1. Missing value at end of arguments.
+        assertFailsClosed(arguments: ["SequoiaBrowser", "--isolated-profile-key"], label: "missing-value")
+
+        // 2. Rejected path-traversal, hidden, leading-hyphen, empty, whitespace, slash keys.
+        for badKey in ["..", ".", ".hidden", "trailing.", "a..b", "a/b", "", "   ", "-flag", "--disposable-profile", String(repeating: "a", count: 65)] {
+            assertFailsClosed(arguments: ["SequoiaBrowser", "--isolated-profile-key", badKey], label: "cli-space-\(badKey)")
+            assertFailsClosed(arguments: ["SequoiaBrowser", "--isolated-profile-key=\(badKey)"], label: "cli-eq-\(badKey)")
+            assertFailsClosed(environment: ["SEQUOIA_ISOLATED_PROFILE_KEY": badKey], label: "env-key-\(badKey)")
+        }
+
+        // 3. Next flag treated as value.
+        assertFailsClosed(
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "-NSDocumentRevisionsDebugMode", "YES"],
+            label: "next-flag-as-value"
+        )
+
+        // 4. Duplicated --isolated-profile-key options (different and identical).
+        assertFailsClosed(
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "alpha", "--isolated-profile-key", "beta"],
+            label: "duplicate-cli-different"
+        )
+        assertFailsClosed(
+            arguments: ["SequoiaBrowser", "--isolated-profile-key=alpha", "--isolated-profile-key=alpha"],
+            label: "duplicate-cli-same"
+        )
+
+        // 5. Conflicting isolation modes (persistent vs disposable, CLI vs env).
+        assertFailsClosed(
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "alpha", "--disposable-profile"],
+            label: "conflict-cli-persistent-and-disposable"
+        )
+        assertFailsClosed(
+            environment: ["SEQUOIA_DISPOSABLE_PROFILE": "1"],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "alpha"],
+            label: "conflict-cli-persistent-and-env-disposable"
+        )
+        assertFailsClosed(
+            environment: ["SEQUOIA_ISOLATED_PROFILE_KEY": "beta"],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "alpha"],
+            label: "conflict-cli-and-env-different-keys"
+        )
+        assertFailsClosed(
+            environment: ["SEQUOIA_ISOLATED_PROFILE_KEY": ".."],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "alpha"],
+            label: "conflict-valid-cli-and-invalid-env"
+        )
+
+        // 6. Malformed disposable option syntax / invalid env boolean.
+        assertFailsClosed(arguments: ["SequoiaBrowser", "--disposable-profile=yes"], label: "malformed-disposable-eq")
+        assertFailsClosed(environment: ["SEQUOIA_DISPOSABLE_PROFILE": "maybe"], label: "invalid-disposable-env")
+        assertFailsClosed(environment: ["SEQUOIA_DISPOSABLE_PROFILE": ""], label: "empty-disposable-env")
+
+        // 7. Valid isolation options & normal launch preserved cleanly.
+        let standardRuntime = RuntimeEnvironment.detect(
+            environment: ["SEQUOIA_DISPOSABLE_PROFILE": "0"],
+            arguments: ["SequoiaBrowser"],
+            hasXCTestClass: false
+        )
+        XCTAssertEqual(standardRuntime.mode, .standard)
+        XCTAssertNil(standardRuntime.isolationValidationError)
+
+        let validSpace = RuntimeEnvironment.detect(
+            environment: [:],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "phase62_a124.run-1"],
+            hasXCTestClass: false
+        )
+        XCTAssertEqual(validSpace.mode, .isolatedPersistentProfile(profileKey: "phase62_a124.run-1"))
+        XCTAssertNil(validSpace.isolationValidationError)
+
+        let validEq = RuntimeEnvironment.detect(
+            environment: [:],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key=phase62_a124.run-2"],
+            hasXCTestClass: false
+        )
+        XCTAssertEqual(validEq.mode, .isolatedPersistentProfile(profileKey: "phase62_a124.run-2"))
+        XCTAssertNil(validEq.isolationValidationError)
+
+        let validEnv = RuntimeEnvironment.detect(
+            environment: ["SEQUOIA_ISOLATED_PROFILE_KEY": "phase62_env_key"],
+            arguments: ["SequoiaBrowser"],
+            hasXCTestClass: false
+        )
+        XCTAssertEqual(validEnv.mode, .isolatedPersistentProfile(profileKey: "phase62_env_key"))
+        XCTAssertNil(validEnv.isolationValidationError)
+
+        let validMatchingBoth = RuntimeEnvironment.detect(
+            environment: ["SEQUOIA_ISOLATED_PROFILE_KEY": "same_key"],
+            arguments: ["SequoiaBrowser", "--isolated-profile-key", "same_key"],
+            hasXCTestClass: false
+        )
+        XCTAssertEqual(validMatchingBoth.mode, .isolatedPersistentProfile(profileKey: "same_key"))
+        XCTAssertNil(validMatchingBoth.isolationValidationError)
+
+        let validDisposable = RuntimeEnvironment.detect(
+            environment: [:],
+            arguments: ["SequoiaBrowser", "--disposable-profile"],
+            hasXCTestClass: false
+        )
+        if case .isolatedProfile = validDisposable.mode {
+            XCTAssertNil(validDisposable.isolationValidationError)
+        } else {
+            XCTFail("Expected valid .isolatedProfile for --disposable-profile")
+        }
+
+        // 8. Positional launch URL extraction strictly accepts explicit http/https URLs and skips flags/keys.
+        let extracted = RuntimeEnvironment.extractLaunchURLStrings(from: [
+            "SequoiaBrowser",
+            "--isolated-profile-key", "http://not-a-url-key",
+            "--disposable-profile",
+            "-NSDocumentRevisionsDebugMode",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080/page-a",
+            "https://example.test/docs",
+            "bare-token",
+        ])
+        XCTAssertEqual(extracted, ["http://127.0.0.1:8080/page-a", "https://example.test/docs"])
+    }
 }

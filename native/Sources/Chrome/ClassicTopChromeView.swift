@@ -112,7 +112,7 @@ public struct ClassicTopChromeView: View {
                         accessibilityLabelText: "Go back",
                         accessibilityID: "sequoia.classic.back"
                     ) {
-                        engine.goBack()
+                        engine.requestGoBack()
                     }
 
                     ChromeIconButton(
@@ -125,7 +125,7 @@ public struct ClassicTopChromeView: View {
                         accessibilityLabelText: "Go forward",
                         accessibilityID: "sequoia.classic.forward"
                     ) {
-                        engine.goForward()
+                        engine.requestGoForward()
                     }
 
                     if activeTab.isLoading {
@@ -151,7 +151,7 @@ public struct ClassicTopChromeView: View {
                             accessibilityLabelText: "Reload page",
                             accessibilityID: "sequoia.classic.reload"
                         ) {
-                            engine.reload()
+                            engine.requestReload(hard: false)
                         }
                     }
                 }
@@ -341,7 +341,11 @@ public struct ClassicTopChromeView: View {
                     if !tab.isPinned {
                         Text(tab.title)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isActive || isHovered ? theme.textPrimary : theme.textSecondary)
+                            .foregroundStyle(
+                                isActive || isHovered
+                                    ? theme.textPrimary
+                                    : theme.textSecondary.opacity(tab.isHibernated ? 0.68 : 1.0)
+                            )
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -353,14 +357,26 @@ public struct ClassicTopChromeView: View {
             .help(
                 tab.isSharedPin
                     ? "\(tab.title) (Shared Pin across Spaces)"
-                    : (tab.isPinned ? "\(tab.title) (Pinned in \(engine.activeSpace.name))" : tab.title)
+                    : (tab.isPinned
+                        ? "\(tab.title) (Pinned in \(engine.activeSpace.name))"
+                        : (tab.isHibernated ? "\(tab.title) (Sleeping tab)" : tab.title))
             )
             .accessibilityLabel(
                 tab.isSharedPin
                     ? "Shared pinned tab: \(tab.title)"
-                    : (tab.isPinned ? "Pinned tab: \(tab.title)" : tab.title)
+                    : (tab.isPinned
+                        ? "Pinned tab: \(tab.title)"
+                        : (tab.isHibernated ? "\(tab.title), Sleeping tab" : tab.title))
             )
             .accessibilityAddTraits(isActive ? [.isSelected] : [])
+
+            if !tab.isPinned && tab.isHibernated && !isHovered {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .help("Sleeping tab — click to wake")
+                    .accessibilityHidden(true)
+            }
 
             if !tab.isPinned && tab.isPlayingAudio {
                 TabAudioIndicatorButton(
@@ -376,7 +392,7 @@ public struct ClassicTopChromeView: View {
 
             if !tab.isPinned {
                 Button {
-                    engine.closeTab(id: tab.id)
+                    engine.requestCloseTab(id: tab.id)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
@@ -461,7 +477,7 @@ public struct ClassicTopChromeView: View {
             .disabled(!PrivacyBoundary.isSafeForExternalBrowserHandoff(url: tab.url))
             Divider()
             Button("Close Tab") {
-                engine.closeTab(id: tab.id)
+                engine.requestCloseTab(id: tab.id)
             }
         }
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: isActive)

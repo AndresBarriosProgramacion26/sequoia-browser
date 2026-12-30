@@ -442,7 +442,11 @@ public struct CommandPaletteView: View {
         }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            engine.navigate(input: trimmed, inNewTab: openInNewTab)
+            if openInNewTab {
+                engine.navigate(input: trimmed, inNewTab: true)
+            } else {
+                engine.requestNavigate(input: trimmed)
+            }
             onDismiss()
         }
     }
@@ -457,7 +461,11 @@ public struct CommandPaletteView: View {
 
         case .favorite, .bookmark, .history, .navigate:
             if let url = item.url {
-                engine.navigate(input: url, inNewTab: openInNewTab)
+                if openInNewTab {
+                    engine.navigate(input: url, inNewTab: true)
+                } else {
+                    engine.requestNavigate(input: url)
+                }
             }
             onDismiss()
 

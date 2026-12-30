@@ -33,6 +33,9 @@ private struct Phase2ShellTestHostView: View {
 
 @MainActor
 final class Phase2LayoutContinuityTests: XCTestCase {
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
+
     private var fixtures: FixtureEnvironment!
     private var testWindow: NSWindow?
     private var hostingView: NSHostingView<Phase2ShellTestHostView>?
@@ -51,13 +54,18 @@ final class Phase2LayoutContinuityTests: XCTestCase {
         let engineToTeardown = activeEngine
         activeEngine = nil
 
+        var nonSharedTrackedStoreIDs = Set<UUID>()
         if let engine = engineToTeardown {
+            let trackedIDs = engine.registry.trackedPersistentStoreIdentifiers
             let openIDs = engine.tabs.map(\.id)
             for tabID in openIDs {
                 engine.registry.removeWebView(for: tabID)
             }
-            for spaceID in disposableSpaceIDs {
+            for spaceID in trackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
+                if !Self.sharedDisposableSpaceIDs.contains(spaceID) {
+                    nonSharedTrackedStoreIDs.insert(spaceID)
+                }
             }
         }
 
@@ -68,11 +76,8 @@ final class Phase2LayoutContinuityTests: XCTestCase {
         hostState = nil
 
         await drainMainRunLoop(milliseconds: 50)
-        if let engine = engineToTeardown {
-            await engine.registry.removeAllTrackedPersistentStores()
-        }
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in nonSharedTrackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -310,8 +315,8 @@ final class Phase2LayoutContinuityTests: XCTestCase {
     // MARK: - Test 3: Command Palette End-to-End Precedence, Deduplication, Space Isolation & New Tab Mode
 
     func testCommandPaletteEndToEndSelectionDeduplicationAndNewTabMode() async throws {
-        let space1ID = UUID()
-        let space2ID = UUID()
+        let space1ID = Self.sharedDisposableSpaces[0].id
+        let space2ID = Self.sharedDisposableSpaces[1].id
         let (engine, _, host, window) = makeHostedShell(
             spaceIDs: [space1ID, space2ID],
             settings: BrowserSettings(
@@ -407,11 +412,12 @@ final class Phase2LayoutContinuityTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeHostedShell(
-        spaceIDs: [UUID] = [UUID()],
+        spaceIDs: [UUID]? = nil,
         settings: BrowserSettings = .default
     ) -> (BrowserEngine, Phase2ShellHostState, NSHostingView<Phase2ShellTestHostView>, NSWindow) {
-        disposableSpaceIDs.append(contentsOf: spaceIDs)
-        let spaces = spaceIDs.enumerated().map { index, id in
+        let resolvedSpaceIDs = spaceIDs ?? [Self.sharedDisposableSpaces[0].id]
+        disposableSpaceIDs.append(contentsOf: resolvedSpaceIDs)
+        let spaces = resolvedSpaceIDs.enumerated().map { index, id in
             BrowserSpace(
                 id: id,
                 name: "Phase2 Space \(index + 1)",

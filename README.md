@@ -22,14 +22,16 @@
   <img src="design-assets/ui-light-mode.png" alt="Sequoia design preview showing the Start Page, tab controls and browser toolbar" width="100%">
 </picture>
 
-*Design preview from the original prototype. The native app is in development. Some controls shown here, including the music player, are planned.*
+*Design preview from the original prototype. The native macOS app now implements Phases 0–6.2 (real WebKit browsing, all three layouts, local FTS5 search with `FULL` SQLite durability, content blocking, ambient/local/web audio, automatic floating video, camera/microphone permissions, fail-closed profile isolation, battery/energy hardening and tab hibernation) and is ready for owner-operated daily-use verification.*
 
 ## What you can try
 
-- **Separate your sessions.** Open a site in two Spaces to keep its cookies and local storage separate. A shared pin opens the same address in each Space with that Space’s sign-in state.
-- **Move your tabs.** Switch between a vertical sidebar, compact top bar and classic top bar while keeping the current page open.
+- **Separate your sessions.** Open a site in two Spaces to keep its cookies, local storage and site permissions separate. Create, rename and delete Spaces. A shared pin opens the same address in each Space with that Space’s sign-in state.
+- **Move your tabs.** Switch between a vertical sidebar, compact top bar and classic top bar while keeping the current page open inside a single persistent `WebViewStageNSView`.
 - **Find a page again.** Press **⌘K** to search open tabs, favorites, bookmarks and history. The native app uses SQLite full-text search through GRDB.swift.
-- **Pick up where you left off.** Reopen your normal session after a restart. Use **⇧⌘N** for a private tab. Files you save to disk remain there after private browsing ends.
+- **Browse cleanly.** Offline WebKit content blocking (`WKContentRuleListStore`, 180 independently authored MIT rules) with per-site, per-Space Shield exceptions and fail-closed fallback.
+- **Listen and watch without interruption.** Press **⇧⌘M** for ambient sound presets, local audio playback and supported web media controls (strictly excluding private tabs). Supported playing videos float automatically on tab switch and restore seamlessly when you return.
+- **Pick up where you left off.** Reopen your normal session after a restart, with unsaved-form protection and optional idle tab sleep. Use **⇧⌘N** for a private tab. Files you save to disk remain there after private browsing ends.
 
 Sequoia uses Swift 6, SwiftUI, AppKit and the WebKit engine supplied by macOS. Browsing data lives on your Mac. Websites and search providers still receive requests you send. Read the [privacy guide](PRIVACY.md) and [site compatibility notes](COMPATIBILITY.md) before trying personal accounts.
 
@@ -60,13 +62,14 @@ With Python 3 available, run the following from the root.
 
 The runner generates the Xcode project, starts two local web origins and runs the macOS test suite. See [Testing](TESTING.md) for regression scenarios and [Performance](PERFORMANCE.md) for measurement targets.
 
-## Roadmap
+## Roadmap & Status
 
-| Area | Next milestone |
+| Area | Status |
 | --- | --- |
-| Privacy and Spaces | Local content blocking, site exceptions and controls to create, rename and delete Spaces |
-| Audio | Ambient sound, local playback and controls for supported web media |
-| Reliability | Upgrade and recovery tests, site compatibility, accessibility and Release profiling |
+| Core browsing, layouts & persistence (Phases 0–3.1.2) | Implemented — WebKit tabs, three layouts, five palettes, GRDB/SQLite FTS5, session recovery |
+| Privacy, Spaces & content blocking (Phase 4) | Implemented — 180-rule MIT `WKContentRuleList` (`v1.1.0`), per-Space Shield exceptions, Space lifecycle |
+| Audio & automatic floating video (Phases 5 & 5.1) | Implemented — ambient synth presets, local audio, isolated `WKContentWorld` media bridge, floating video |
+| Hardening, permissions, rendering & battery (Phases 6–6.2) | Implemented — single persistent `WebViewStageNSView`, fullscreen protection, Ask-by-default camera/mic permissions, per-form unsaved-work protection, conservative opt-in tab sleep, fail-closed profile isolation, `PRAGMA synchronous = FULL` WAL durability, `DESIGN.md` token system, 315/315 automated tests (2 consecutive runs) and 600 s qualification soak; owner live-site acceptance pending |
 
 The [product requirements](ANTIGRAVITY_SOP_AND_REQUIREMENTS.md) describe the intended behavior. The [dependency inventory](THIRD_PARTY_NOTICES.md) records which libraries the app uses and which are still under evaluation.
 

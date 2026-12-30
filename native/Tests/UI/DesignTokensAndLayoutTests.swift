@@ -12,6 +12,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         let engines = createdEngines
         createdEngines.removeAll()
         for engine in engines {
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
         try await super.tearDown()
@@ -248,9 +249,11 @@ final class DesignTokensAndLayoutTests: XCTestCase {
 
         let initialLoadCount = engine.registry.loadCount(for: liveTab.id)
 
-        let initialContainer = findWebViewContainer(in: host.window.contentView)
-        XCTAssertNotNil(initialContainer)
-        XCTAssertTrue(initialContainer?.hostedWebView === initialWebView)
+        let initialStage = findWebViewStage(in: host.window.contentView)
+        XCTAssertNotNil(initialStage)
+        XCTAssertTrue(initialStage?.activeWebView === initialWebView)
+        XCTAssertTrue(initialWebView.superview === initialStage)
+        XCTAssertEqual(initialStage?.removeFromSuperviewCount, 0)
 
         // Cycle Side -> Compact -> Classic -> Side (Collapsed) -> Side (Expanded)
         let sequence: [(TabArchitecture, Bool)] = [
@@ -276,14 +279,23 @@ final class DesignTokensAndLayoutTests: XCTestCase {
                 initialLoadCount,
                 "Layout switch to \(arch.rawValue) unexpectedly triggered a page reload"
             )
-            let currentContainer = findWebViewContainer(in: host.window.contentView)
+            let currentStage = findWebViewStage(in: host.window.contentView)
             XCTAssertTrue(
-                currentContainer === initialContainer,
-                "WebViewContainerView was recreated instead of staying stably mounted across \(arch.rawValue)"
+                currentStage === initialStage,
+                "WebViewStageNSView was recreated instead of staying stably mounted across \(arch.rawValue)"
             )
             XCTAssertTrue(
-                currentContainer?.hostedWebView === initialWebView,
+                currentStage?.activeWebView === initialWebView,
                 "Hosted WKWebView detached during transition to \(arch.rawValue)"
+            )
+            XCTAssertTrue(
+                initialWebView.superview === currentStage,
+                "WKWebView superview changed during transition to \(arch.rawValue)"
+            )
+            XCTAssertEqual(
+                currentStage?.removeFromSuperviewCount,
+                0,
+                "WebViewStageNSView unexpectedly detached a managed WKWebView during transition to \(arch.rawValue)"
             )
         }
     }
@@ -364,7 +376,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
     }
 
     func testWebViewContainerWindowConfiguratorAndRepeatedLayoutSwitchesDeallocateCleanly() {
-        weak var weakContainer: WebViewContainerView?
+        weak var weakStage: WebViewStageNSView?
         weak var weakConfigurator: WindowConfiguratorAnchorView?
         weak var weakAddressField: AddressNSTextField?
 
@@ -377,10 +389,10 @@ final class DesignTokensAndLayoutTests: XCTestCase {
                 settingsOpen: false
             )
 
-            weakContainer = findWebViewContainer(in: host.window.contentView)
+            weakStage = findWebViewStage(in: host.window.contentView)
             weakConfigurator = findSubview(ofType: WindowConfiguratorAnchorView.self, in: host.window.contentView)
             weakAddressField = findSubview(ofType: AddressNSTextField.self, in: host.window.contentView)
-            XCTAssertNotNil(weakContainer)
+            XCTAssertNotNil(weakStage)
             XCTAssertNotNil(weakConfigurator)
             XCTAssertNotNil(weakAddressField)
 
@@ -402,7 +414,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         }
 
         pumpRunLoop(seconds: 0.1)
-        XCTAssertNil(weakContainer, "WebViewContainerView retained after window teardown")
+        XCTAssertNil(weakStage, "WebViewStageNSView retained after window teardown")
         XCTAssertNil(weakConfigurator, "WindowConfiguratorAnchorView retained after window teardown")
         XCTAssertNil(weakAddressField, "AddressNSTextField retained after repeated layout switching and window teardown")
     }
@@ -629,6 +641,7 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         let engine = BrowserEngine(
             runtime: RuntimeEnvironment.detect(),
             tabStore: tabStore,
+            registry: EphemeralUITestWebViewRegistry(),
             settings: settings
         )
 
@@ -778,8 +791,8 @@ final class DesignTokensAndLayoutTests: XCTestCase {
         return (width, height)
     }
 
-    private func findWebViewContainer(in view: NSView?) -> WebViewContainerView? {
-        findSubview(ofType: WebViewContainerView.self, in: view)
+    private func findWebViewStage(in view: NSView?) -> WebViewStageNSView? {
+        findSubview(ofType: WebViewStageNSView.self, in: view)
     }
 
     private func findSubview<T: NSView>(ofType type: T.Type, in view: NSView?) -> T? {

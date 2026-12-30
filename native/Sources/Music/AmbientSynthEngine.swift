@@ -164,13 +164,15 @@ public final class AmbientSynthEngine {
     public func sync(preset: AmbientPreset, isPlaying: Bool, volume: Double, isMuted: Bool) {
         currentPreset = preset
         parameters.storePreset(preset)
-        parameters.storeActive(isPlaying)
-
         let clampedVolume = (volume.isFinite && !volume.isNaN) ? max(0.0, min(1.0, volume)) : 0.0
         let targetGain = (isPlaying && !isMuted) ? (clampedVolume * Self.masterGainScale) : 0.0
+        // Playback time belongs to MusicController. Silent presets need no audio
+        // hardware or continuous oscillator work after the normal fade-out.
+        let needsAudio = targetGain > 0
+        parameters.storeActive(needsAudio)
         parameters.storeTargetMasterGain(targetGain)
 
-        if isPlaying {
+        if needsAudio {
             idlePauseTask?.cancel()
             idlePauseTask = nil
             lastErrorMessage = nil
@@ -186,7 +188,9 @@ public final class AmbientSynthEngine {
                 isEngineRunning = false
                 return
             }
-            scheduleIdleEnginePause()
+            if isEngineRunning && idlePauseTask == nil {
+                scheduleIdleEnginePause()
+            }
         }
     }
 
@@ -336,6 +340,7 @@ public final class AmbientSynthEngine {
             // Allow ~650ms (> 4.5 time constants of the 140ms fade-out) before pausing audio hardware.
             try? await Task.sleep(for: .milliseconds(650))
             guard !Task.isCancelled, let self else { return }
+            self.idlePauseTask = nil
             guard !self.parameters.loadIsActive() else { return }
             if let engine = self.audioEngine, engine.isRunning {
                 engine.pause()

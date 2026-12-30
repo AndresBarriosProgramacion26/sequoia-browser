@@ -97,6 +97,11 @@ public protocol BrowserStorageManaging: Sendable {
     func deleteSiteException(spaceID: UUID, host: String) async throws
     func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException]
 
+    func upsertSiteMediaPermission(_ permission: SiteMediaPermissionRecord) async throws
+    func deleteSiteMediaPermission(spaceID: UUID, origin: String, resource: MediaCaptureResource) async throws
+    func deleteAllSiteMediaPermissions(spaceID: UUID) async throws
+    func listSiteMediaPermissions(spaceID: UUID) async throws -> [SiteMediaPermissionRecord]
+
     func upsertSpace(_ space: BrowserSpace) async throws
     func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws
     func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int)
@@ -131,6 +136,10 @@ public extension BrowserStorageManaging {
     func upsertSiteException(_ exception: SiteProtectionException) async throws {}
     func deleteSiteException(spaceID: UUID, host: String) async throws {}
     func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] { [] }
+    func upsertSiteMediaPermission(_ permission: SiteMediaPermissionRecord) async throws {}
+    func deleteSiteMediaPermission(spaceID: UUID, origin: String, resource: MediaCaptureResource) async throws {}
+    func deleteAllSiteMediaPermissions(spaceID: UUID) async throws {}
+    func listSiteMediaPermissions(spaceID: UUID) async throws -> [SiteMediaPermissionRecord] { [] }
     func upsertSpace(_ space: BrowserSpace) async throws {}
     func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {}
     func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
@@ -208,6 +217,10 @@ public actor NoOpBrowserStorage: BrowserStorageManaging {
     public func upsertSiteException(_ exception: SiteProtectionException) async throws {}
     public func deleteSiteException(spaceID: UUID, host: String) async throws {}
     public func listSiteExceptions(spaceID: UUID) async throws -> [SiteProtectionException] { [] }
+    public func upsertSiteMediaPermission(_ permission: SiteMediaPermissionRecord) async throws {}
+    public func deleteSiteMediaPermission(spaceID: UUID, origin: String, resource: MediaCaptureResource) async throws {}
+    public func deleteAllSiteMediaPermissions(spaceID: UUID) async throws {}
+    public func listSiteMediaPermissions(spaceID: UUID) async throws -> [SiteMediaPermissionRecord] { [] }
     public func upsertSpace(_ space: BrowserSpace) async throws {}
     public func deleteSpace(spaceID: UUID, fallbackActiveSpaceID: UUID) async throws {}
     public func spaceDataCounts(spaceID: UUID) async throws -> (bookmarkCount: Int, historyCount: Int, downloadCount: Int, exceptionCount: Int) {
@@ -231,11 +244,31 @@ public final class NoOpContentBlocker: ContentBlockingManaging {
     public func invalidateAndRemoveCompiledLists() async {}
 }
 
-// MARK: - Phase 5 Music & Web Media Bridge Contracts (Contract C)
+// MARK: - Phase 5 & 6.1 Music, Web Media Bridge & Capture Permission Contracts (Contract C)
+
+public protocol MediaCaptureAuthorizing: Sendable {
+    func authorizationStatus(for resource: MediaCaptureResource) async -> SystemMediaAuthorizationStatus
+    func requestAccess(for resource: MediaCaptureResource) async -> Bool
+}
 
 @MainActor
 public protocol WebMediaCommandDispatching: AnyObject {
     func sendMediaCommand(_ command: MediaBridgeCommand, to tabID: UUID)
+    func sendMediaCommandAsync(_ command: MediaBridgeCommand, to tabID: UUID) async -> MediaBridgeCommandResult
+    /// A144: Validates that `snapshot` belongs to a currently live tab, open browsing identity,
+    /// and current document generation before ingestion or caching in `MusicController`.
+    func isLiveWebMediaOwner(_ snapshot: WebMediaSnapshot) -> Bool
+}
+
+public extension WebMediaCommandDispatching {
+    func sendMediaCommandAsync(_ command: MediaBridgeCommand, to tabID: UUID) async -> MediaBridgeCommandResult {
+        sendMediaCommand(command, to: tabID)
+        return MediaBridgeCommandResult(status: .success)
+    }
+
+    func isLiveWebMediaOwner(_ snapshot: WebMediaSnapshot) -> Bool {
+        true
+    }
 }
 
 @MainActor
@@ -259,6 +292,9 @@ public protocol MusicPlaybackControlling: AnyObject {
     var lastPlaybackError: String? { get }
     var isNowPlayingPublished: Bool { get }
 
+    func setAuthorizedBrowsingIdentity(_ identity: BrowsingIdentity)
+    func setProgressUIVisible(_ visible: Bool)
+    func setPowerState(isLowPowerMode: Bool, isOccluded: Bool)
     func togglePlayPause()
     func nextTrack()
     func previousTrack()
@@ -273,4 +309,10 @@ public protocol MusicPlaybackControlling: AnyObject {
     func handleWebMediaSnapshot(_ snapshot: WebMediaSnapshot)
     func clearWebMedia(for tabID: UUID)
     func shutdown()
+}
+
+public extension MusicPlaybackControlling {
+    func setAuthorizedBrowsingIdentity(_ identity: BrowsingIdentity) {}
+    func setProgressUIVisible(_ visible: Bool) {}
+    func setPowerState(isLowPowerMode: Bool, isOccluded: Bool) {}
 }

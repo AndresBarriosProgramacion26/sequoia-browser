@@ -2525,4 +2525,767 @@ final class BrowserDatabaseTests: XCTestCase {
         XCTAssertEqual(finalFTSCounts.bookmarks, 1, "Zero stale bookmark_fts rows may remain after Space deletion")
         try await verifyDB.closeStorage()
     }
+
+    // MARK: - 28. Phase 6.1 (A94): v1 -> v5 Migration, Site Media Permissions CRUD, Privacy Guards & Scoped Clearing
+
+    func testV5MigrationSiteMediaPermissionsCRUDIsolationValidationAndScopedClearing() async throws {
+        let dbURL = makeDatabaseURL(name: "phase61-a94-site-permissions.sqlite")
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+
+        // Step 1: Start at v1 schema and upgrade cleanly through v2 -> v3 -> v4 -> v5_phase61_site_permissions.
+        do {
+            let v1DB = track(
+                try BrowserDatabase(
+                    databaseURL: dbURL,
+                    migrator: BrowserDatabase.makeSchemaOnlyMigrator()
+                )
+            )
+            try await v1DB.closeStorage()
+        }
+
+        do {
+            let db = track(try BrowserDatabase(databaseURL: dbURL))
+
+            let tableExists: Int? = try await db.executeTestRead { rawDB in
+                try Int.fetchOne(
+                    rawDB,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'site_media_permissions'"
+                )
+            }
+            let indexExists: Int? = try await db.executeTestRead { rawDB in
+                try Int.fetchOne(
+                    rawDB,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_site_media_permissions_space'"
+                )
+            }
+            XCTAssertEqual(tableExists, 1)
+            XCTAssertEqual(indexExists, 1)
+
+            // Reject insecure non-loopback HTTP origin.
+            do {
+                try await db.upsertSiteMediaPermission(
+                    SiteMediaPermissionRecord(
+                        spaceID: engID,
+                        origin: "http://evil.example",
+                        resource: .camera,
+                        decision: .allow
+                    )
+                )
+                XCTFail("Expected insecure http://evil.example origin to be rejected")
+            } catch let error as StorageRuntimeError {
+                if case .rejectedByPrivacyPolicy = error {
+                    // Expected privacy policy rejection.
+                } else {
+                    XCTFail("Expected StorageRuntimeError.rejectedByPrivacyPolicy, got \(error)")
+                }
+            }
+
+            // Reject session-only .allowOnce persistence.
+            do {
+                try await db.upsertSiteMediaPermission(
+                    SiteMediaPermissionRecord(
+                        spaceID: engID,
+                        origin: "https://meet.example.org",
+                        resource: .microphone,
+                        decision: .allowOnce
+                    )
+                )
+                XCTFail("Expected .allowOnce permission to be rejected from persistent SQLite")
+            } catch let error as StorageRuntimeError {
+                if case .rejectedByPrivacyPolicy = error {
+                    // Expected privacy policy rejection.
+                } else {
+                    XCTFail("Expected StorageRuntimeError.rejectedByPrivacyPolicy, got \(error)")
+                }
+            }
+
+            // Reject unknown / private Space UUID via foreign key constraint.
+            do {
+                try await db.upsertSiteMediaPermission(
+                    SiteMediaPermissionRecord(
+                        spaceID: UUID(),
+                        origin: "https://meet.example.org",
+                        resource: .camera,
+                        decision: .allow
+                    )
+                )
+                XCTFail("Expected foreign key constraint failure for unknown/private Space UUID")
+            } catch {
+                // Expected SQLite foreign key violation.
+            }
+
+            // Upsert valid HTTPS and local loopback origins across Engineering and Design Spaces.
+            try await db.upsertSiteMediaPermission(
+                SiteMediaPermissionRecord(
+                    spaceID: engID,
+                    origin: "https://Meet.Example.ORG",
+                    resource: .camera,
+                    decision: .allow,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_000_100)
+                )
+            )
+            try await db.upsertSiteMediaPermission(
+                SiteMediaPermissionRecord(
+                    spaceID: engID,
+                    origin: "http://127.0.0.1:8443",
+                    resource: .microphone,
+                    decision: .deny,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_000_200)
+                )
+            )
+            try await db.upsertSiteMediaPermission(
+                SiteMediaPermissionRecord(
+                    spaceID: designID,
+                    origin: "https://meet.example.org",
+                    resource: .camera,
+                    decision: .deny,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_000_300)
+                )
+            )
+
+            // Update-in-place on conflict(spaceId, origin, resource).
+            try await db.upsertSiteMediaPermission(
+                SiteMediaPermissionRecord(
+                    spaceID: engID,
+                    origin: "https://meet.example.org",
+                    resource: .camera,
+                    decision: .ask,
+                    updatedAt: Date(timeIntervalSince1970: 1_700_000_400)
+                )
+            )
+
+            let engList = try await db.listSiteMediaPermissions(spaceID: engID)
+            XCTAssertEqual(engList.count, 2)
+            XCTAssertEqual(engList[0].origin, "http://127.0.0.1:8443")
+            XCTAssertEqual(engList[0].resource, .microphone)
+            XCTAssertEqual(engList[0].decision, .deny)
+            XCTAssertEqual(engList[1].origin, "https://meet.example.org")
+            XCTAssertEqual(engList[1].resource, .camera)
+            XCTAssertEqual(engList[1].decision, .ask)
+
+            // Space isolation: Design Space retains its independent .deny decision.
+            let designList = try await db.listSiteMediaPermissions(spaceID: designID)
+            XCTAssertEqual(designList.count, 1)
+            XCTAssertEqual(designList[0].origin, "https://meet.example.org")
+            XCTAssertEqual(designList[0].decision, .deny)
+
+            // Delete single permission strictly scoped to Space + origin + resource.
+            try await db.deleteSiteMediaPermission(
+                spaceID: engID,
+                origin: "https://MEET.EXAMPLE.ORG",
+                resource: .camera
+            )
+            let engAfterSingleDelete = try await db.listSiteMediaPermissions(spaceID: engID)
+            XCTAssertEqual(engAfterSingleDelete.map(\.origin), ["http://127.0.0.1:8443"])
+            let designUnchanged = try await db.listSiteMediaPermissions(spaceID: designID)
+            XCTAssertEqual(designUnchanged.count, 1)
+
+            // clearSpaceData with clearSitePermissions == false preserves permissions.
+            try await db.clearSpaceData(
+                spaceID: engID,
+                scope: DataClearingScope(
+                    clearHistory: true,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: false,
+                    clearSitePermissions: false
+                )
+            )
+            let engStillPreserved = try await db.listSiteMediaPermissions(spaceID: engID)
+            XCTAssertEqual(engStillPreserved.count, 1)
+
+            // clearSpaceData with clearSitePermissions == true clears ONLY Engineering permissions.
+            try await db.clearSpaceData(
+                spaceID: engID,
+                scope: DataClearingScope(
+                    clearHistory: false,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: false,
+                    clearSitePermissions: true
+                )
+            )
+            let engAfterClear = try await db.listSiteMediaPermissions(spaceID: engID)
+            XCTAssertTrue(engAfterClear.isEmpty)
+            let designStillIntact = try await db.listSiteMediaPermissions(spaceID: designID)
+            XCTAssertEqual(designStillIntact.count, 1)
+
+            try await db.closeStorage()
+        }
+
+        // Reopen and verify Design permission survived reopen, then clearAllNormalData clears it.
+        do {
+            let db2 = track(try BrowserDatabase(databaseURL: dbURL))
+            let reopenedDesign = try await db2.listSiteMediaPermissions(spaceID: designID)
+            XCTAssertEqual(reopenedDesign.count, 1)
+
+            try await db2.clearAllNormalData(
+                scope: DataClearingScope(
+                    clearHistory: false,
+                    clearSiteData: false,
+                    clearDownloads: false,
+                    clearBookmarksAndFavorites: false,
+                    clearSavedTabsAndPins: false,
+                    clearSiteExceptions: false,
+                    clearSitePermissions: true
+                )
+            )
+            let designAfterClearAll = try await db2.listSiteMediaPermissions(spaceID: designID)
+            XCTAssertTrue(designAfterClearAll.isEmpty)
+            try await db2.closeStorage()
+        }
+    }
+
+    // MARK: - 29. Phase 6.1 (A94): Space Deletion Cascades Site Media Permissions & ManagedBrowserStorage Forwarding
+
+    func testV5SiteMediaPermissionsCascadeOnSpaceDeletionAndForwardThroughManagedStorage() async throws {
+        let dbURL = makeDatabaseURL(name: "phase61-a94-cascade.sqlite")
+        let managed = track(ManagedBrowserStorage(databaseURL: dbURL))
+        let state = await managed.initializeStorageIfNeeded()
+        XCTAssertEqual(state, .ready)
+
+        let engID = BrowserSpace.engineeringID
+        let designID = BrowserSpace.designID
+
+        try await managed.upsertSiteMediaPermission(
+            SiteMediaPermissionRecord(
+                spaceID: engID,
+                origin: "https://meet.google.com",
+                resource: .cameraAndMicrophone,
+                decision: .allow
+            )
+        )
+        try await managed.upsertSiteMediaPermission(
+            SiteMediaPermissionRecord(
+                spaceID: designID,
+                origin: "https://studio.example.org",
+                resource: .camera,
+                decision: .allow
+            )
+        )
+        try await managed.upsertSiteMediaPermission(
+            SiteMediaPermissionRecord(
+                spaceID: designID,
+                origin: "https://voice.example.org",
+                resource: .microphone,
+                decision: .deny
+            )
+        )
+
+        let designBeforeDelete = try await managed.listSiteMediaPermissions(spaceID: designID)
+        XCTAssertEqual(designBeforeDelete.count, 2)
+
+        // Delete Design Space -> SQLite ON DELETE CASCADE removes Design's site_media_permissions cleanly.
+        try await managed.deleteSpace(spaceID: designID, fallbackActiveSpaceID: engID)
+
+        let designAfterDelete = try await managed.listSiteMediaPermissions(spaceID: designID)
+        XCTAssertTrue(designAfterDelete.isEmpty)
+
+        // Engineering permissions remain intact; verify deleteAllSiteMediaPermissions clears Engineering cleanly.
+        let engSurviving = try await managed.listSiteMediaPermissions(spaceID: engID)
+        XCTAssertEqual(engSurviving.count, 1)
+        XCTAssertEqual(engSurviving[0].origin, "https://meet.google.com")
+        XCTAssertEqual(engSurviving[0].resource, .cameraAndMicrophone)
+
+        try await managed.deleteAllSiteMediaPermissions(spaceID: engID)
+        let engCleared = try await managed.listSiteMediaPermissions(spaceID: engID)
+        XCTAssertTrue(engCleared.isEmpty)
+        try await managed.closeStorage()
+
+        // Verify zero foreign key violations on reopen.
+        let verifyDB = track(try BrowserDatabase(databaseURL: dbURL))
+        let fkViolations: Int = try await verifyDB.executeTestRead { rawDB in
+            try Row.fetchAll(rawDB, sql: "PRAGMA foreign_key_check").count
+        }
+        XCTAssertEqual(fkViolations, 0)
+        try await verifyDB.closeStorage()
+    }
+
+    // MARK: - 30. Phase 6.2 (A146): WAL PRAGMA synchronous = FULL After Open & Migration + Clean Truncate Checkpoint on Close
+
+    func testA146SynchronousFullAfterOpenAndMigrationAndCleanWALCheckpointOnClose() async throws {
+        let dbURL = makeDatabaseURL(name: "phase62-a146-wal-full-sync.sqlite")
+
+        // Open at pre-v5 schema first and verify FULL (2) persists both before and after running v5 migration.
+        do {
+            let db = track(
+                try BrowserDatabase(
+                    databaseURL: dbURL,
+                    migrator: BrowserDatabase.makePreV5Migrator()
+                )
+            )
+            let journalMode = try await db.journalMode()
+            let fkEnabled = try await db.foreignKeysEnabled()
+            let syncBeforeMigration = try await db.writerSynchronousMode()
+
+            XCTAssertEqual(journalMode.lowercased(), "wal")
+            XCTAssertTrue(fkEnabled)
+            XCTAssertEqual(syncBeforeMigration, 2, "A146: Writer connection must enforce PRAGMA synchronous = FULL (2) after GRDB open")
+
+            try await db.applyMigrations(BrowserDatabase.makeMigrator())
+
+            let syncAfterMigration = try await db.writerSynchronousMode()
+            XCTAssertEqual(syncAfterMigration, 2, "A146: Writer connection must remain PRAGMA synchronous = FULL (2) after migrations")
+
+            for idx in 0..<25 {
+                try await db.recordHistoryVisit(
+                    spaceID: BrowserSpace.engineeringID,
+                    url: "https://a146.example.org/page-\(idx)",
+                    title: "A146 Full Sync Page \(idx)",
+                    visitedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx))
+                )
+            }
+
+            try await db.closeStorage()
+
+            let rawReport = await db.lastCheckpointReport
+            let report = try XCTUnwrap(rawReport, "close() must record PRAGMA wal_checkpoint(TRUNCATE) result")
+            XCTAssertEqual(report.busy, 0, "Clean close without busy readers must complete with busy == 0")
+            XCTAssertFalse(report.isBlockedByBusyReader)
+            XCTAssertGreaterThanOrEqual(report.logFrames, 0)
+            XCTAssertEqual(report.checkpointedFrames, report.logFrames)
+        }
+
+        // After graceful close() with PRAGMA wal_checkpoint(TRUNCATE), any lingering -wal file must be absent or 0 bytes.
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        if FileManager.default.fileExists(atPath: walURL.path) {
+            let attrs = try FileManager.default.attributesOfItem(atPath: walURL.path)
+            let walSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            XCTAssertEqual(walSize, 0, "Graceful close() WAL truncate checkpoint should leave 0-byte WAL residue")
+        }
+
+        // Reopen with production migrator and verify FULL durability + every committed write and FTS5 entry survived intact.
+        do {
+            let reopened = track(try BrowserDatabase(databaseURL: dbURL))
+            let reopenedSync = try await reopened.writerSynchronousMode()
+            XCTAssertEqual(reopenedSync, 2, "Reopened production database must enforce PRAGMA synchronous = FULL (2)")
+            let recent = try await reopened.listRecentHistory(spaceID: BrowserSpace.engineeringID, limit: 50)
+            XCTAssertEqual(recent.count, 25)
+            let ftsHits = try await reopened.searchHistory(spaceID: BrowserSpace.engineeringID, query: "A146", limit: 50)
+            XCTAssertEqual(ftsHits.count, 25)
+            try await reopened.closeStorage()
+        }
+    }
+
+    // MARK: - 31. Phase 6.2 (A124): Populated Prior-Version Upgrade (v4 -> v5), Backup/Restore & 30 Tabs Across 3 Spaces
+
+    func testA124PopulatedPriorVersionUpgradeBackupRestoreAndThirtyTabsAcrossThreeSpaces() async throws {
+        let primaryDir = tempRootURL.appendingPathComponent("a124-primary", isDirectory: true)
+        let backupDir = tempRootURL.appendingPathComponent("a124-backup", isDirectory: true)
+        let restoreDir = tempRootURL.appendingPathComponent("a124-restore", isDirectory: true)
+        try FileManager.default.createDirectory(at: primaryDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+
+        let primaryDBURL = primaryDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
+        let backupDBURL = backupDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
+        let restoreDBURL = restoreDir.appendingPathComponent("sequoia.sqlite", isDirectory: false)
+
+        let disposableSpaces = BrowserSpace.makeDisposableTestSeeds()
+        XCTAssertEqual(disposableSpaces.count, 3)
+
+        let sharedPinA = GlobalPin(id: UUID(), url: "https://swift.org/", title: "Swift", sortOrder: 0)
+        let sharedPinB = GlobalPin(id: UUID(), url: "https://webkit.org/", title: "WebKit", sortOrder: 1)
+        let sharedPins = [sharedPinA, sharedPinB]
+
+        var allTabs: [SavedTabRecord] = []
+        var selectedBySpace: [UUID: UUID] = [:]
+        var expectedLocalPinTabIDs = Set<UUID>()
+        var expectedStartPageTabIDs = Set<UUID>()
+
+        // Build 30 tabs across 3 disposable Spaces (10 tabs per Space: 2 shared pins, 1 local pin, 1 Start Page, 6 normal).
+        for (spaceIdx, space) in disposableSpaces.enumerated() {
+            let sharedTabA = SavedTabRecord(
+                id: UUID(),
+                spaceID: space.id,
+                pinID: sharedPinA.id,
+                isPinned: true,
+                title: sharedPinA.title,
+                url: sharedPinA.url,
+                sortOrder: 0,
+                lastActiveAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(spaceIdx * 100))
+            )
+            let sharedTabB = SavedTabRecord(
+                id: UUID(),
+                spaceID: space.id,
+                pinID: sharedPinB.id,
+                isPinned: true,
+                title: sharedPinB.title,
+                url: sharedPinB.url,
+                sortOrder: 1,
+                lastActiveAt: Date(timeIntervalSince1970: 1_700_000_001 + Double(spaceIdx * 100))
+            )
+            let localPinTab = SavedTabRecord(
+                id: UUID(),
+                spaceID: space.id,
+                pinID: nil,
+                isPinned: true,
+                title: "Space \(spaceIdx) Local Pin",
+                url: "https://space\(spaceIdx).example.org/local-pin",
+                sortOrder: 2,
+                lastActiveAt: Date(timeIntervalSince1970: 1_700_000_002 + Double(spaceIdx * 100))
+            )
+            expectedLocalPinTabIDs.insert(localPinTab.id)
+
+            let startPageTab = SavedTabRecord(
+                id: UUID(),
+                spaceID: space.id,
+                pinID: nil,
+                isPinned: false,
+                title: "Start Page",
+                url: nil,
+                sortOrder: 3,
+                lastActiveAt: Date(timeIntervalSince1970: 1_700_000_003 + Double(spaceIdx * 100))
+            )
+            expectedStartPageTabIDs.insert(startPageTab.id)
+
+            var spaceTabs: [SavedTabRecord] = [sharedTabA, sharedTabB, localPinTab, startPageTab]
+            for tabOffset in 0..<6 {
+                let normalTab = SavedTabRecord(
+                    id: UUID(),
+                    spaceID: space.id,
+                    pinID: nil,
+                    isPinned: false,
+                    title: "Space \(spaceIdx) Doc \(tabOffset)",
+                    url: "https://space\(spaceIdx).example.org/doc-\(tabOffset)",
+                    sortOrder: 4 + tabOffset,
+                    lastActiveAt: Date(timeIntervalSince1970: 1_700_000_010 + Double(spaceIdx * 100 + tabOffset))
+                )
+                spaceTabs.append(normalTab)
+            }
+            XCTAssertEqual(spaceTabs.count, 10)
+            selectedBySpace[space.id] = spaceTabs[6].id
+            allTabs.append(contentsOf: spaceTabs)
+        }
+        XCTAssertEqual(allTabs.count, 30)
+
+        let expectedActiveSpaceID = disposableSpaces[1].id
+        let initialSnapshot = SessionSnapshot(
+            spaces: disposableSpaces,
+            globalPins: sharedPins,
+            savedTabs: allTabs,
+            selectedTabBySpace: selectedBySpace,
+            activeSpaceID: expectedActiveSpaceID
+        )
+
+        // Step 1: Populate a genuine pre-v5 (v1-v4) database and close cleanly (checkpointing WAL).
+        do {
+            let v4DB = track(
+                try BrowserDatabase(
+                    databaseURL: primaryDBURL,
+                    migrator: BrowserDatabase.makePreV5Migrator()
+                )
+            )
+            let preV5PermissionsTable: Int? = try await v4DB.executeTestRead { rawDB in
+                try Int.fetchOne(
+                    rawDB,
+                    sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'site_media_permissions'"
+                )
+            }
+            XCTAssertNil(preV5PermissionsTable, "Pre-v5 database must not yet have site_media_permissions")
+
+            try await v4DB.saveSessionSnapshot(initialSnapshot)
+
+            for (spaceIdx, space) in disposableSpaces.enumerated() {
+                // Start Page favorites (2 per Space)
+                var slots = FavoriteSlot.emptySlots(for: space.id, count: 6)
+                slots[0] = FavoriteSlot(
+                    slotIndex: 0,
+                    spaceID: space.id,
+                    title: "Space \(spaceIdx) Fav A",
+                    url: "https://fav-a.space\(spaceIdx).example.org/"
+                )
+                slots[1] = FavoriteSlot(
+                    slotIndex: 1,
+                    spaceID: space.id,
+                    title: "Space \(spaceIdx) Fav B",
+                    url: "https://fav-b.space\(spaceIdx).example.org/"
+                )
+                try await v4DB.saveStartFavorites(spaceID: space.id, slots: slots)
+
+                // Regular bookmarks (2 per Space)
+                for bmIdx in 0..<2 {
+                    _ = try await v4DB.upsertBookmark(
+                        BookmarkRecord(
+                            spaceID: space.id,
+                            title: "A124 Space\(spaceIdx) Bookmark \(bmIdx)",
+                            url: "https://bm\(bmIdx).space\(spaceIdx).example.org/ref"
+                        )
+                    )
+                }
+
+                // History entries (3 per Space)
+                for histIdx in 0..<3 {
+                    try await v4DB.recordHistoryVisit(
+                        spaceID: space.id,
+                        url: "https://hist\(histIdx).space\(spaceIdx).example.org/article",
+                        title: "A124 Space\(spaceIdx) History \(histIdx)",
+                        visitedAt: Date(timeIntervalSince1970: 1_700_001_000 + Double(spaceIdx * 10 + histIdx))
+                    )
+                }
+
+                // Site exceptions (2 per Space)
+                try await v4DB.upsertSiteException(
+                    SiteProtectionException(spaceID: space.id, host: "pause-a.space\(spaceIdx).example.org")
+                )
+                try await v4DB.upsertSiteException(
+                    SiteProtectionException(spaceID: space.id, host: "pause-b.space\(spaceIdx).example.org")
+                )
+
+                // Downloads (1 per Space)
+                try await v4DB.upsertDownload(
+                    DownloadRecord(
+                        spaceID: space.id,
+                        filename: "space\(spaceIdx)-archive.zip",
+                        sourceOrigin: "https://downloads.space\(spaceIdx).example.org",
+                        totalBytes: 4_096,
+                        receivedBytes: 4_096,
+                        state: .completed
+                    )
+                )
+            }
+
+            try await v4DB.closeStorage()
+        }
+
+        // Step 2: Copy a clean backup (sequoia.sqlite + any -wal/-shm sidecars) into backupDir.
+        func copyDatabaseBundle(from sourceURL: URL, to destinationURL: URL) throws {
+            try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+            for suffix in ["-wal", "-shm"] {
+                let srcSidecar = URL(fileURLWithPath: sourceURL.path + suffix)
+                if FileManager.default.fileExists(atPath: srcSidecar.path) {
+                    let dstSidecar = URL(fileURLWithPath: destinationURL.path + suffix)
+                    try FileManager.default.copyItem(at: srcSidecar, to: dstSidecar)
+                }
+            }
+        }
+        try copyDatabaseBundle(from: primaryDBURL, to: backupDBURL)
+
+        // Shared fidelity verifier for upgraded primary and restored backup databases.
+        func verifyUpgradedDatabase(at dbURL: URL, label: String) async throws {
+            let db = track(try BrowserDatabase(databaseURL: dbURL))
+
+            let integrity: String? = try await db.executeTestRead { rawDB in
+                try String.fetchOne(rawDB, sql: "PRAGMA integrity_check")
+            }
+            XCTAssertEqual(integrity?.lowercased(), "ok", "\(label): PRAGMA integrity_check must be ok")
+
+            let fkViolations: Int = try await db.executeTestRead { rawDB in
+                try Row.fetchAll(rawDB, sql: "PRAGMA foreign_key_check").count
+            }
+            XCTAssertEqual(fkViolations, 0, "\(label): Zero foreign key violations allowed")
+
+            let rawRestoredSnapshot = try await db.loadSessionSnapshot()
+            let restoredSnapshot = try XCTUnwrap(rawRestoredSnapshot)
+            XCTAssertEqual(restoredSnapshot.spaces, disposableSpaces, "\(label): All 3 Spaces must match")
+            XCTAssertEqual(restoredSnapshot.activeSpaceID, expectedActiveSpaceID)
+            XCTAssertEqual(restoredSnapshot.globalPins, sharedPins)
+            XCTAssertEqual(restoredSnapshot.savedTabs.count, 30, "\(label): All 30 tabs across 3 Spaces must survive")
+            XCTAssertEqual(restoredSnapshot.selectedTabBySpace, selectedBySpace)
+
+            let restoredLocalPinIDs = Set(
+                restoredSnapshot.savedTabs.filter { $0.isPinned && $0.pinID == nil }.map(\.id)
+            )
+            XCTAssertEqual(restoredLocalPinIDs, expectedLocalPinTabIDs)
+            let restoredStartIDs = Set(restoredSnapshot.savedTabs.filter { $0.url == nil }.map(\.id))
+            XCTAssertEqual(restoredStartIDs, expectedStartPageTabIDs)
+
+            for (spaceIdx, space) in disposableSpaces.enumerated() {
+                let spaceTabs = restoredSnapshot.savedTabs.filter { $0.spaceID == space.id }
+                XCTAssertEqual(spaceTabs.count, 10, "\(label): Space \(spaceIdx) must retain all 10 tabs")
+
+                let favorites = try await db.listStartFavorites(spaceID: space.id)
+                XCTAssertEqual(favorites.count, 2)
+
+                let bookmarks = try await db.listBookmarks(spaceID: space.id)
+                XCTAssertEqual(bookmarks.count, 4)
+
+                let bmSearch = try await db.searchBookmarks(spaceID: space.id, query: "A124 Space\(spaceIdx)", limit: 10)
+                XCTAssertEqual(bmSearch.count, 2)
+
+                let history = try await db.listRecentHistory(spaceID: space.id, limit: 10)
+                XCTAssertEqual(history.count, 3)
+
+                let histSearch = try await db.searchHistory(spaceID: space.id, query: "A124 Space\(spaceIdx)", limit: 10)
+                XCTAssertEqual(histSearch.count, 3)
+
+                let exceptions = try await db.listSiteExceptions(spaceID: space.id)
+                XCTAssertEqual(
+                    exceptions.map(\.host),
+                    ["pause-a.space\(spaceIdx).example.org", "pause-b.space\(spaceIdx).example.org"]
+                )
+
+                let downloads = try await db.listDownloads(spaceID: space.id)
+                XCTAssertEqual(downloads.count, 1)
+                XCTAssertEqual(downloads.first?.filename, "space\(spaceIdx)-archive.zip")
+
+                // Verify upgraded v5 site_media_permissions table accepts inserts & reads per Space.
+                try await db.upsertSiteMediaPermission(
+                    SiteMediaPermissionRecord(
+                        spaceID: space.id,
+                        origin: "https://meet.space\(spaceIdx).example.org",
+                        resource: .cameraAndMicrophone,
+                        decision: .allow
+                    )
+                )
+                let perms = try await db.listSiteMediaPermissions(spaceID: space.id)
+                XCTAssertEqual(perms.count, 1)
+                XCTAssertEqual(perms.first?.origin, "https://meet.space\(spaceIdx).example.org")
+                XCTAssertEqual(perms.first?.decision, .allow)
+            }
+
+            try await db.closeStorage()
+        }
+
+        // Step 3: Upgrade primary v4 -> v5 and verify complete fidelity.
+        try await verifyUpgradedDatabase(at: primaryDBURL, label: "Primary v4->v5 upgrade")
+
+        // Step 4: Restore from clean backup copy into third isolated directory and verify complete fidelity.
+        try copyDatabaseBundle(from: backupDBURL, to: restoreDBURL)
+        try await verifyUpgradedDatabase(at: restoreDBURL, label: "Restored backup v4->v5")
+    }
+
+    // MARK: - 32. Phase 6.2 (A146): Busy Reader During Close Checkpoint & Corrupt Recovery Durability
+
+    func testA146BusyReaderDuringCloseRecordsBusyCheckpointWithoutDataLossAndCorruptRecoveryUsesFullDurability() async throws {
+        let dbURL = makeDatabaseURL(name: "phase62-a146-busy-reader.sqlite")
+
+        let db = track(try BrowserDatabase(databaseURL: dbURL, busyTimeoutMs: 100))
+        try await db.recordHistoryVisit(
+            spaceID: BrowserSpace.engineeringID,
+            url: "https://a146-busy.example.org/baseline",
+            title: "Baseline Before Reader Lock",
+            visitedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        // Open an independent read-only connection holding a clean GRDB read transaction on a background GCD queue
+        // (avoids leaving raw BEGIN DEFERRED open across inDatabase, which triggers GRDB's preconditionNoUnsafeTransactionLeft).
+        var readerConfig = Configuration()
+        readerConfig.readonly = true
+        readerConfig.busyMode = .timeout(0.05)
+        let externalReader = try DatabaseQueue(path: dbURL.path, configuration: readerConfig)
+        let readerQueue = DispatchQueue(label: "local.sequoia.tests.a146-busy-reader")
+        let releaseReaderSnapshot = DispatchSemaphore(value: 0)
+        let readerFinishedLock = OSAllocatedUnfairLock<(finished: Bool, continuation: CheckedContinuation<Void, Never>?)>(
+            initialState: (false, nil)
+        )
+
+        // Acquire a WAL read mark on the current snapshot before subsequent writes append new WAL frames.
+        // Only the synchronous GCD reader thread waits on `releaseReaderSnapshot`; async test code awaits continuations.
+        let snapshotResult: Result<Int?, any Error> = await withCheckedContinuation { snapshotContinuation in
+            readerQueue.async {
+                defer {
+                    let pendingContinuation = readerFinishedLock.withLock { state -> CheckedContinuation<Void, Never>? in
+                        state.finished = true
+                        let pending = state.continuation
+                        state.continuation = nil
+                        return pending
+                    }
+                    pendingContinuation?.resume()
+                }
+                var snapshotResumed = false
+                do {
+                    try externalReader.read { rawDB in
+                        let count = try Int.fetchOne(rawDB, sql: "SELECT COUNT(*) FROM history_entries")
+                        snapshotResumed = true
+                        snapshotContinuation.resume(returning: .success(count))
+                        _ = releaseReaderSnapshot.wait(timeout: .now() + 10)
+                    }
+                } catch {
+                    if !snapshotResumed {
+                        snapshotContinuation.resume(returning: .failure(error))
+                    }
+                }
+            }
+        }
+
+        let awaitReaderFinish: @Sendable () async -> Void = {
+            await withCheckedContinuation { finishedContinuation in
+                let alreadyFinished = readerFinishedLock.withLock { state -> Bool in
+                    if state.finished {
+                        return true
+                    }
+                    state.continuation = finishedContinuation
+                    return false
+                }
+                if alreadyFinished {
+                    finishedContinuation.resume()
+                }
+            }
+        }
+
+        var heldReaderError: (any Error)?
+        do {
+            switch snapshotResult {
+            case .success(let count):
+                XCTAssertEqual(count, 1)
+            case .failure(let error):
+                throw error
+            }
+
+            // Commit additional rows past the reader's WAL mark.
+            for idx in 1...5 {
+                try await db.recordHistoryVisit(
+                    spaceID: BrowserSpace.engineeringID,
+                    url: "https://a146-busy.example.org/during-lock-\(idx)",
+                    title: "Committed Under Busy Reader \(idx)",
+                    visitedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx))
+                )
+            }
+
+            // Closing while externalReader holds an older WAL snapshot must NOT fail or drop committed rows,
+            // and must record busy != 0 in lastCheckpointReport.
+            try await db.closeStorage()
+
+            let rawBusyReport = await db.lastCheckpointReport
+            let busyReport = try XCTUnwrap(rawBusyReport)
+            XCTAssertNotEqual(busyReport.busy, 0, "A146: Active concurrent reader must cause WAL truncate checkpoint to report busy != 0")
+            XCTAssertTrue(busyReport.isBlockedByBusyReader)
+        } catch {
+            heldReaderError = error
+        }
+
+        // Always release the GRDB read transaction cleanly and await completion before closing externalReader.
+        releaseReaderSnapshot.signal()
+        await awaitReaderFinish()
+        try externalReader.close()
+        if let heldReaderError {
+            throw heldReaderError
+        }
+
+        // Reopen and verify all 6 committed rows survived intact and clean close now checkpoints with busy == 0.
+        let reopened = track(try BrowserDatabase(databaseURL: dbURL))
+        let integrity: String? = try await reopened.executeTestRead { rawDB in
+            try String.fetchOne(rawDB, sql: "PRAGMA integrity_check")
+        }
+        XCTAssertEqual(integrity?.lowercased(), "ok")
+        let reopenedSync = try await reopened.writerSynchronousMode()
+        XCTAssertEqual(reopenedSync, 2)
+
+        let survivingHistory = try await reopened.listRecentHistory(spaceID: BrowserSpace.engineeringID, limit: 20)
+        XCTAssertEqual(survivingHistory.count, 6, "Zero committed rows may be lost after busy-reader close")
+
+        try await reopened.closeStorage()
+        let rawCleanReport = await reopened.lastCheckpointReport
+        let cleanReport = try XCTUnwrap(rawCleanReport)
+        XCTAssertEqual(cleanReport.busy, 0, "After busy reader closes, subsequent WAL truncate checkpoint must succeed with busy == 0")
+
+        // Confirm corrupt-DB preservation & recovery remains intact and opens the clean DB with FULL durability.
+        let corruptURL = makeDatabaseURL(name: "phase62-a146-corrupt.sqlite")
+        let corruptPayload = Data("A146-CORRUPT-SQLITE-BYTES-MUST-BE-PRESERVED".utf8)
+        try corruptPayload.write(to: corruptURL)
+
+        let recovered = track(try BrowserDatabase.openOrRecover(at: corruptURL))
+        let rawRecoveryNotice = await recovered.recoveryNotice
+        let recoveryNotice = try XCTUnwrap(rawRecoveryNotice)
+        XCTAssertEqual(try Data(contentsOf: recoveryNotice.corruptBackupURL), corruptPayload)
+        let recoveredSync = try await recovered.writerSynchronousMode()
+        XCTAssertEqual(recoveredSync, 2, "Recovered database must also run with PRAGMA synchronous = FULL (2)")
+        try await recovered.closeStorage()
+    }
 }

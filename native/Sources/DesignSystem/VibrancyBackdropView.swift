@@ -43,12 +43,16 @@ private struct VisualEffectMaterialRepresentable: NSViewRepresentable {
     }
 }
 
-/// Vibrancy backdrop honoring `VibrancyID`, Light/Dark theme tint, and macOS Reduce Transparency.
+/// Vibrancy backdrop honoring `VibrancyID`, Light/Dark theme tint, macOS Reduce Transparency,
+/// and Low Power Mode (`AppPowerState`).
 ///
 /// Compositing rule: apply ONLY to browser chrome and Start Page — never stack over live `WKWebView`.
 @MainActor
 public struct VibrancyBackdropView: View {
+    public static let preferredVisualEffectState: NSVisualEffectView.State = .followsWindowActiveState
+
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(AppPowerState.self) private var appPowerState: AppPowerState?
 
     public let vibrancyID: VibrancyID
     public let role: VibrancySurfaceRole
@@ -58,6 +62,14 @@ public struct VibrancyBackdropView: View {
         self.vibrancyID = vibrancyID
         self.role = role
         self.isDark = isDark
+    }
+
+    public static func shouldUseOpaqueFallback(
+        vibrancyID: VibrancyID,
+        reduceTransparency: Bool,
+        isLowPowerModeEnabled: Bool
+    ) -> Bool {
+        reduceTransparency || vibrancyID == .solidMinimal || isLowPowerModeEnabled
     }
 
     private var vibrancy: SequoiaVibrancyTokens {
@@ -87,14 +99,20 @@ public struct VibrancyBackdropView: View {
     }
 
     public var body: some View {
+        let useOpaqueFallback = Self.shouldUseOpaqueFallback(
+            vibrancyID: vibrancyID,
+            reduceTransparency: reduceTransparency,
+            isLowPowerModeEnabled: appPowerState?.isLowPowerModeEnabled == true
+        )
+
         ZStack {
-            if reduceTransparency {
+            if useOpaqueFallback {
                 opaqueFallbackColor
             } else {
                 VisualEffectMaterialRepresentable(
                     material: vibrancy.nsVisualEffectMaterial,
                     blendingMode: .behindWindow,
-                    state: .active,
+                    state: Self.preferredVisualEffectState,
                     isDark: isDark
                 )
                 tintColor
@@ -109,19 +127,26 @@ public struct VibrancyBackdropView: View {
 @MainActor
 public struct WindowChromeConfigurator: NSViewRepresentable {
     public let themePreference: ThemePreference
+    public var isElementFullscreenActive: Bool
 
-    public init(themePreference: ThemePreference) {
+    public init(
+        themePreference: ThemePreference,
+        isElementFullscreenActive: Bool = false
+    ) {
         self.themePreference = themePreference
+        self.isElementFullscreenActive = isElementFullscreenActive
     }
 
     public func makeNSView(context: Context) -> WindowConfiguratorAnchorView {
         let view = WindowConfiguratorAnchorView()
         view.themePreference = themePreference
+        view.isElementFullscreenActive = isElementFullscreenActive
         return view
     }
 
     public func updateNSView(_ nsView: WindowConfiguratorAnchorView, context: Context) {
         nsView.themePreference = themePreference
+        nsView.isElementFullscreenActive = isElementFullscreenActive
         nsView.applyWindowConfiguration()
     }
 }
@@ -129,6 +154,7 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
 @MainActor
 public final class WindowConfiguratorAnchorView: NSView {
     public var themePreference: ThemePreference = .dark
+    public var isElementFullscreenActive: Bool = false
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -138,23 +164,28 @@ public final class WindowConfiguratorAnchorView: NSView {
     public func applyWindowConfiguration() {
         guard let window else { return }
 
-        if !window.styleMask.contains(.fullSizeContentView) {
-            window.styleMask.insert(.fullSizeContentView)
-        }
-        if !window.titlebarAppearsTransparent {
-            window.titlebarAppearsTransparent = true
-        }
-        if window.titleVisibility != .hidden {
-            window.titleVisibility = .hidden
-        }
-        if window.isMovableByWindowBackground {
-            window.isMovableByWindowBackground = false
-        }
-        if window.isOpaque {
-            window.isOpaque = false
-        }
-        if window.backgroundColor != .clear {
-            window.backgroundColor = .clear
+        // A109: Never mutate styleMask, opacity, or backgroundColor during macOS fullscreen
+        // or WebKit HTML5 element fullscreen transitions.
+        let isFullscreen = window.styleMask.contains(.fullScreen) || isElementFullscreenActive
+        if !isFullscreen {
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
+            if !window.titlebarAppearsTransparent {
+                window.titlebarAppearsTransparent = true
+            }
+            if window.titleVisibility != .hidden {
+                window.titleVisibility = .hidden
+            }
+            if window.isMovableByWindowBackground {
+                window.isMovableByWindowBackground = false
+            }
+            if window.isOpaque {
+                window.isOpaque = false
+            }
+            if window.backgroundColor != .clear {
+                window.backgroundColor = .clear
+            }
         }
 
         let targetAppearanceName: NSAppearance.Name?

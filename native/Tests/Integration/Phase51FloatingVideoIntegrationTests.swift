@@ -183,6 +183,8 @@ private struct Phase51ShellTestHostView: View {
 
 @MainActor
 final class Phase51FloatingVideoIntegrationTests: XCTestCase {
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
     private static var cachedLandscapeMP4: Data?
     private static var cachedPortraitMP4: Data?
 
@@ -248,24 +250,30 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
             controller.shutdown()
         }
 
-        // Step 3: Shut down engines, close SQLite pools via engine storage, and remove tracked WebKit stores.
+        // Step 3: Clear website data ONLY for tracked persistent stores actually instantiated,
+        // shut down engines, close SQLite pools, and remove only non-shared tracked stores.
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var nonSharedTrackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
             engine.dismissFloatingVideo(pauseSource: true)
             engine.onWebMediaSnapshot = nil
             engine.onWebMediaCleared = nil
-            for spaceID in disposableSpaceIDs {
+            engine.onActiveBrowsingIdentityChanged = nil
+            let trackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            for spaceID in trackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
+                if !Self.sharedDisposableSpaceIDs.contains(spaceID) {
+                    nonSharedTrackedStoreIDs.insert(spaceID)
+                }
             }
             await engine.shutdownAndCloseStorage()
-            await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 4: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 4: Remove any non-shared tracked disposable WKWebsiteDataStore identifiers.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in nonSharedTrackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -302,7 +310,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
     func testYouTubeVideoAutoFloatsOnTabSwitchPreservesSingleWebViewZeroReloadAndRestoresOnReturn() async throws {
         let tempRoot = try makeTempDirectory(prefix: "p51-auto-float")
         let db = try makeTrackedDatabase(at: tempRoot.appendingPathComponent("sequoia.sqlite"))
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -409,7 +417,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
     // MARK: - Test 2: Portrait Video Aspect Ratio & Website Scope (.youtubeOnly vs .allSupported)
 
     func testPortraitVideoAspectRatioAndWebsiteScopeYouTubeOnlyVsAllSupported() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceID)
 
@@ -488,7 +496,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
     // MARK: - Test 3: Close Pauses & Suppresses Re-Pop Until Return; Closing Source Tab Releases WebView
 
     func testCloseFloatingVideoPausesSuppressesRePopUntilReturnAndSourceCloseOrNavigationDismisses() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceID)
 
@@ -558,7 +566,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
         isolatedPrefStores.append(prefs)
         prefs.saveSettings(.default)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceAID = spaces[0].id
         let spaceBID = spaces[1].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceAID)
@@ -662,7 +670,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
     // MARK: - Test 5: YouTube SPA Navigation & All 3 Layout Switches Keep Floating Video Synchronized
 
     func testYouTubeSPANavigationAndLayoutSwitchesKeepFloatingVideoSynchronized() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceID)
 
@@ -707,7 +715,7 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
     // MARK: - Test 6: 50 Rapid Floating Activation/Dismissal Cycles Leave Zero Leaked WebViews
 
     func testFiftyFloatingActivationDismissalCyclesLeaveZeroLeakedWebViewsAndLowOverhead() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _, host, window) = makeHostedShell(spaces: spaces, activeSpaceID: spaceID)
 
@@ -910,6 +918,10 @@ final class Phase51FloatingVideoIntegrationTests: XCTestCase {
             commandDispatcher: engine,
             enableSystemNowPlaying: false
         )
+        music.setAuthorizedBrowsingIdentity(engine.activeTab.identity)
+        engine.onActiveBrowsingIdentityChanged = { [weak music] identity in
+            music?.setAuthorizedBrowsingIdentity(identity)
+        }
         engine.onWebMediaSnapshot = { [weak music] snapshot in
             music?.handleWebMediaSnapshot(snapshot)
         }

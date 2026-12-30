@@ -50,21 +50,25 @@ final class Phase4BlockingAndSpacesIntegrationTests: XCTestCase {
         testWindow = nil
         containerView = nil
 
-        // Step 2: Shut down engines, close SQLite pools via engine storage, and remove tracked WebKit stores.
+        // Step 2: Clear/remove ONLY actually tracked persistent stores (never instantiate unused Space UUIDs),
+        // shut down engines, and close SQLite pools via engine storage.
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var trackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
-            for spaceID in disposableSpaceIDs {
+            let engineTrackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            trackedStoreIDs.formUnion(engineTrackedIDs)
+            for spaceID in engineTrackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
             }
             await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 3: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 3: Drain RunLoop and ensure only actually-tracked disposable stores are removed.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in trackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -118,14 +122,15 @@ final class Phase4BlockingAndSpacesIntegrationTests: XCTestCase {
         )
         await engine.persistSessionNow()
 
-        // Cold compile bundled sequoia-default-rules.json (128 rules, primary ruleset).
+        // Cold compile bundled sequoia-default-rules.json (180 rules, primary ruleset v1.1.0).
         await engine.prepareContentBlockerIfNeeded()
         XCTAssertEqual(
             engine.contentBlockerStatus,
-            .active(ruleCount: 128, version: "1.0.0", usingFallback: false)
+            .active(ruleCount: 180, version: "1.1.0", usingFallback: false)
         )
         let summary = try XCTUnwrap(blocker.activeRuleSummary)
-        XCTAssertEqual(summary.ruleCount, 128)
+        XCTAssertEqual(summary.ruleCount, 180)
+        XCTAssertEqual(summary.version, "1.1.0")
         XCTAssertFalse(summary.usingFallback)
         XCTAssertFalse(summary.compiledFromCache)
 
@@ -356,7 +361,8 @@ final class Phase4BlockingAndSpacesIntegrationTests: XCTestCase {
 
         let warmSummary = try XCTUnwrap(relaunchedBlocker.activeRuleSummary)
         XCTAssertTrue(warmSummary.compiledFromCache, "Relaunch against existing store dir must load from compiled cache")
-        XCTAssertEqual(warmSummary.ruleCount, 128)
+        XCTAssertEqual(warmSummary.ruleCount, 180)
+        XCTAssertEqual(warmSummary.version, "1.1.0")
         XCTAssertFalse(warmSummary.usingFallback)
 
         XCTAssertTrue(relaunchedEngine.isProtectionPaused(for: "127.0.0.1", in: .space(spaceAID)))
@@ -432,7 +438,8 @@ final class Phase4BlockingAndSpacesIntegrationTests: XCTestCase {
 
         let coldSummary = try XCTUnwrap(freshBlocker.activeRuleSummary)
         XCTAssertFalse(coldSummary.compiledFromCache, "Fresh store directory must cold-compile rules before restore")
-        XCTAssertEqual(coldSummary.ruleCount, 128)
+        XCTAssertEqual(coldSummary.ruleCount, 180)
+        XCTAssertEqual(coldSummary.version, "1.1.0")
         XCTAssertFalse(coldSummary.usingFallback)
 
         let stats = try await fixtures.originA.fetchStats()

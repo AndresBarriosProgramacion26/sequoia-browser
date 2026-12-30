@@ -302,6 +302,30 @@ public actor ManagedBrowserStorage: BrowserStorageManaging {
         return try await db.listSiteExceptions(spaceID: spaceID)
     }
 
+    public func upsertSiteMediaPermission(_ permission: SiteMediaPermissionRecord) async throws {
+        let db = try await requireDatabase()
+        try await db.upsertSiteMediaPermission(permission)
+    }
+
+    public func deleteSiteMediaPermission(
+        spaceID: UUID,
+        origin: String,
+        resource: MediaCaptureResource
+    ) async throws {
+        let db = try await requireDatabase()
+        try await db.deleteSiteMediaPermission(spaceID: spaceID, origin: origin, resource: resource)
+    }
+
+    public func deleteAllSiteMediaPermissions(spaceID: UUID) async throws {
+        let db = try await requireDatabase()
+        try await db.deleteAllSiteMediaPermissions(spaceID: spaceID)
+    }
+
+    public func listSiteMediaPermissions(spaceID: UUID) async throws -> [SiteMediaPermissionRecord] {
+        let db = try await requireDatabase()
+        return try await db.listSiteMediaPermissions(spaceID: spaceID)
+    }
+
     public func upsertSpace(_ space: BrowserSpace) async throws {
         let db = try await requireDatabase()
         try await db.upsertSpace(space)

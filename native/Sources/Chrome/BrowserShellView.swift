@@ -36,6 +36,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
     @State private var dismissedRecoveryBackupURL: URL?
     @State private var dismissedPersistenceError: String?
     @State private var isRetryingStorage = false
+    @State private var liveFloatingFrameOverride: CGRect?
 
     public init(
         engine: BrowserEngine,
@@ -102,7 +103,10 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
             ZStack(alignment: .topLeading) {
                 // 1. SINGLE UNMOVED VIEWPORT SLOT (NEVER branched on tabArchitecture)
                 viewportContainer(
-                    viewportWidth: max(0, proxy.size.width - viewportLeadingInset)
+                    viewportSize: CGSize(
+                        width: max(0, proxy.size.width - viewportLeadingInset),
+                        height: max(0, proxy.size.height - viewportTopInset)
+                    )
                 )
                 .padding(.leading, viewportLeadingInset)
                 .padding(.top, viewportTopInset)
@@ -181,6 +185,21 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                     .zIndex(45)
                 }
 
+                // 4.8. CAMERA & MICROPHONE PERMISSION PROMPT (A94)
+                if let mediaPrompt = engine.pendingMediaPermissionPrompt {
+                    MediaPermissionPromptSheetView(
+                        prompt: mediaPrompt,
+                        activeSpaceName: engine.activeSpace.name,
+                        settings: settings,
+                        isDark: isDark,
+                        onDecision: { decision in
+                            engine.resolveMediaPermissionPrompt(decision: decision)
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(48)
+                }
+
                 // 5. SETTINGS SHEET (⌘,)
                 if isSettingsPresented {
                     BrowserSettingsSheetView(
@@ -196,9 +215,17 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(WindowChromeConfigurator(themePreference: settings.theme))
+        .background(
+            WindowChromeConfigurator(
+                themePreference: settings.theme,
+                isElementFullscreenActive: engine.isAnyWebViewInElementFullscreen
+            )
+        )
         .preferredColorScheme(settings.theme.preferredColorScheme)
-        .frame(minWidth: 640, minHeight: 460)
+        .frame(
+            minWidth: SequoiaLayoutMetrics.minWindowWidth,
+            minHeight: SequoiaLayoutMetrics.minWindowHeight
+        )
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: settings.tabArchitecture)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: settings.sidebarCollapsed)
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isCommandPalettePresented)
@@ -207,7 +234,29 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isBookmarksPresented)
         .animation(SequoiaMotion.commandPresent(reduceMotion: reduceMotion), value: isMusicPresented)
         .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.findState.isPresented)
-        .animation(SequoiaMotion.snappy(reduceMotion: reduceMotion), value: engine.floatingVideoSession?.sourceTabID)
+        .onChange(of: engine.floatingVideoPresentation?.sourceTabID) { _, _ in
+            liveFloatingFrameOverride = nil
+        }
+        .alert(
+            engine.pendingUnsavedWorkPrompt?.title ?? "Leave this page?",
+            isPresented: Binding(
+                get: { engine.pendingUnsavedWorkPrompt != nil },
+                set: { presented in
+                    if !presented {
+                        engine.cancelPendingUnsavedWorkAction()
+                    }
+                }
+            )
+        ) {
+            Button("Stay on Page", role: .cancel) {
+                engine.cancelPendingUnsavedWorkAction()
+            }
+            Button("Leave Page", role: .destructive) {
+                engine.confirmPendingUnsavedWorkAction()
+            }
+        } message: {
+            Text(engine.pendingUnsavedWorkPrompt?.message ?? "Changes you made may not be saved.")
+        }
         .alert(
             "Share Pin Across Spaces?",
             isPresented: Binding(
@@ -248,32 +297,67 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         shieldState.isAwaitingInitialProtectionDecision
     }
 
-    private func viewportContainer(viewportWidth: CGFloat) -> some View {
+    private func viewportContainer(viewportSize: CGSize) -> some View {
         let shieldState = engine.activeTabShieldState()
         let showProtectionDecisionCard = Self.shouldShowProtectionDecisionCard(for: shieldState)
         let showUnloadedCard = !showProtectionDecisionCard && Self.shouldShowUnloadedTabCard(
             for: engine.activeTab,
             hasActiveWebView: engine.activeWebView != nil
         )
+        let isActiveWebViewVisible = !engine.activeTab.isStartPage && !showUnloadedCard && !showProtectionDecisionCard
+        let floatingCornerRadius = settings.cornerRadiusID.floatingOverlayCornerRadius
+        let resolvedFloatingFrame: CGRect? = {
+            // A127 Hotspot #3: Observe structural `floatingVideoPresentation` only — never 1 Hz playback progress!
+            guard let floatingSession = engine.floatingVideoPresentation,
+                  engine.floatingVideoWebView != nil,
+                  viewportSize.width > 0,
+                  viewportSize.height > 0
+            else {
+                return nil
+            }
+            if let override = liveFloatingFrameOverride {
+                let clampedSize = FloatingVideoGeometry.resolvedSize(
+                    preferredWidth: override.width,
+                    aspectRatio: floatingSession.aspectRatio,
+                    viewportSize: viewportSize
+                )
+                let clampedOrigin = FloatingVideoGeometry.clampedOrigin(
+                    override.origin,
+                    playerSize: clampedSize,
+                    viewportSize: viewportSize
+                )
+                return CGRect(origin: clampedOrigin, size: clampedSize)
+            }
+            let videoSettings = settings.floatingVideo
+            let corner = videoSettings.rememberSizeAndPosition ? videoSettings.preferredCorner : .bottomRight
+            let preferredWidth = videoSettings.rememberSizeAndPosition
+                ? videoSettings.preferredWidthPt
+                : FloatingVideoSettings.defaultWidthPt
+            let playerSize = FloatingVideoGeometry.resolvedSize(
+                preferredWidth: preferredWidth,
+                aspectRatio: floatingSession.aspectRatio,
+                viewportSize: viewportSize
+            )
+            let origin = FloatingVideoGeometry.origin(
+                for: corner,
+                playerSize: playerSize,
+                viewportSize: viewportSize
+            )
+            return CGRect(origin: origin, size: playerSize)
+        }()
 
         return ZStack(alignment: .top) {
-            // Strictly opaque surface when rendering a live web page (zero double-stacked vibrancy).
+            // 1. BOTTOM LAYER: opaque web surface, Start Page, or Unloaded Tab card
             if !engine.activeTab.isStartPage {
                 theme.viewportSurface
                     .ignoresSafeArea()
             }
 
-            // Permanently mounted WebView host: never recreated when layout changes.
-            WebViewHostView(webView: engine.activeWebView)
-                .opacity((engine.activeTab.isStartPage || showUnloadedCard || showProtectionDecisionCard) ? 0 : 1)
-                .allowsHitTesting(!engine.activeTab.isStartPage && !showUnloadedCard && !showProtectionDecisionCard)
-                .accessibilityIdentifier("sequoia.viewport.webViewHost")
-
             if engine.activeTab.isStartPage {
                 StartPageView(
                     engine: engine,
                     isDark: isDark,
-                    availableWidth: viewportWidth,
+                    availableWidth: viewportSize.width,
                     fixedClockDate: fixedClockDate,
                     isOverlayPresented: isCommandPalettePresented
                         || isSettingsPresented
@@ -281,6 +365,7 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                         || isBookmarksPresented
                         || isMusicPresented
                         || engine.findState.isPresented
+                        || engine.pendingMediaPermissionPrompt != nil
                         || showProtectionDecisionCard,
                     onOpenCommandBar: {
                         commandPaletteOpensInNewTab = false
@@ -291,13 +376,29 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 unloadedTabCardView
             }
 
+            // 2. MIDDLE LAYER: ONE SINGLE authoritative WebViewStageView (A107/A108/A109/A110)
+            // A138/A149: Isolate native WKWebView stage from SwiftUI layout animation transactions.
+            WebViewStageView(
+                activeWebView: engine.activeWebView,
+                isActiveWebViewVisible: isActiveWebViewVisible,
+                floatingWebView: engine.floatingVideoWebView,
+                floatingFrame: resolvedFloatingFrame,
+                floatingCornerRadius: floatingCornerRadius,
+                floatingAllowsHitTesting: engine.floatingInteractionMode == .pageControls,
+                backgroundPiPWebView: engine.backgroundSystemPiPWebView
+            )
+            .transaction { $0.animation = nil }
+            .accessibilityIdentifier("sequoia.viewport.webViewHost")
+
+            // 3. TOP LAYER: Protection Decision Card, Status Banners, Find Bar, Floating Video Chrome
             if showProtectionDecisionCard {
                 protectionDecisionCardView(state: shieldState)
                     .zIndex(15)
             }
 
-            // Status / Recovery Banners (Database recovery, URL rejection, popup blocked, process termination, navigation error)
+            // Status / Recovery Banners (Database recovery, URL rejection, popup blocked, floating notice, process termination, navigation error)
             statusBannersOverlay
+                .zIndex(18)
 
             // Floating Find-in-Page bar positioned at top-right of viewport (never overlaps chrome)
             if engine.findState.isPresented {
@@ -311,17 +412,19 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 .zIndex(20)
             }
 
-            // Automatic Floating Video Player Overlay (Phase 5.1 — strictly inside content viewport)
-            if let floatingSession = engine.floatingVideoSession,
-               let floatingWebView = engine.floatingVideoWebView
+            // Automatic Floating Video Chrome Overlay (NO WebViewHostView, NO .transition(.opacity) steal race — A108)
+            // Reads structural `floatingVideoPresentation` only so 1 Hz playback ticks never invalidate BrowserShellView.
+            if let floatingSession = engine.floatingVideoPresentation,
+               engine.floatingVideoWebView != nil
             {
                 FloatingVideoOverlayView(
                     engine: engine,
                     session: floatingSession,
-                    webView: floatingWebView,
-                    isDark: isDark
+                    isDark: isDark,
+                    onFrameChange: { updatedFrame in
+                        liveFloatingFrameOverride = updatedFrame
+                    }
                 )
-                .transition(.opacity)
                 .zIndex(25)
             }
         }
@@ -706,6 +809,15 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                 .accessibilityIdentifier("sequoia.banner.popupBlocked")
             }
 
+            if let recoveryBanner = Self.videoRecoveryBannerInfo(
+                statusNotice: engine.floatingVideoStatusNotice,
+                presentationMode: engine.videoPresentationMode,
+                lastOutcome: engine.lastVideoRecoveryOutcome,
+                floatingOwnerTabID: engine.floatingVideoPresentation?.sourceTabID
+            ) {
+                videoRecoveryBannerView(recoveryBanner)
+            }
+
             if engine.activeTab.isWebContentTerminated {
                 statusBanner(
                     icon: "exclamationmark.triangle.fill",
@@ -734,6 +846,134 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         .padding(.top, 10)
     }
 
+    // MARK: - A120 Truthful Video Recovery Banner
+
+    public struct VideoRecoveryBannerDescriptor: Sendable, Equatable {
+        public let message: String
+        public let targetTabID: UUID?
+        public let isUnavailable: Bool
+
+        public init(message: String, targetTabID: UUID?, isUnavailable: Bool) {
+            self.message = message
+            self.targetTabID = targetTabID
+            self.isUnavailable = isUnavailable
+        }
+    }
+
+    internal static func videoRecoveryBannerInfo(
+        statusNotice: String?,
+        presentationMode: VideoPresentationMode,
+        lastOutcome: VideoRecoveryOutcome?,
+        floatingOwnerTabID: UUID?
+    ) -> VideoRecoveryBannerDescriptor? {
+        if case .unavailable(let tabID, let reason) = presentationMode {
+            let trimmedNotice = statusNotice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackDetail: String
+            if let outcome = lastOutcome, !outcome.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fallbackDetail = outcome.detail
+            } else {
+                fallbackDetail = "Video playback could not be restored (\(reason))."
+            }
+            let message = trimmedNotice.isEmpty ? fallbackDetail : trimmedNotice
+            return VideoRecoveryBannerDescriptor(
+                message: message,
+                targetTabID: tabID,
+                isUnavailable: true
+            )
+        }
+        if let notice = statusNotice, !notice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return VideoRecoveryBannerDescriptor(
+                message: notice,
+                targetTabID: floatingOwnerTabID ?? presentationMode.ownerTabID,
+                isUnavailable: false
+            )
+        }
+        return nil
+    }
+
+    private func videoRecoveryBannerView(_ descriptor: VideoRecoveryBannerDescriptor) -> some View {
+        let radius = settings.cornerRadiusID
+        let palette = settings.paletteID.tokens
+        let iconColor = descriptor.isUnavailable
+            ? Color(hex: isDark ? "#FB923C" : "#EA580C")
+            : palette.accent(isDark: isDark)
+
+        return HStack(spacing: SequoiaSpacing.sm) {
+            Image(systemName: descriptor.isUnavailable ? "exclamationmark.triangle.fill" : "pip.enter")
+                .font(.system(size: SequoiaTypography.footnote, weight: .semibold))
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+
+            Text(descriptor.message)
+                .font(.system(size: SequoiaTypography.footnote, weight: .medium))
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: SequoiaSpacing.sm)
+
+            HStack(spacing: SequoiaSpacing.xs) {
+                Button("Return to Tab") {
+                    if engine.floatingVideoPresentation != nil {
+                        engine.returnToFloatingVideoSourceTab()
+                    } else if let targetTabID = descriptor.targetTabID {
+                        engine.selectTab(id: targetTabID)
+                    }
+                    engine.dismissFloatingVideoStatusNotice()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: SequoiaTypography.caption, weight: .medium))
+                .foregroundStyle(theme.textPrimary)
+                .padding(.horizontal, SequoiaSpacing.sm)
+                .padding(.vertical, SequoiaSpacing.xs)
+                .background(radius.innerShape.fill(theme.controlHoverFill.color))
+                .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                .help("Return to the video's source tab")
+                .accessibilityLabel("Return to Video Tab")
+                .accessibilityIdentifier("sequoia.banner.videoRecovery.returnToTab")
+
+                Button("Reload Tab") {
+                    if let targetTabID = descriptor.targetTabID, engine.activeTabID != targetTabID {
+                        engine.selectTab(id: targetTabID)
+                    }
+                    engine.requestReload(hard: false)
+                    engine.dismissFloatingVideoStatusNotice()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: SequoiaTypography.caption, weight: .semibold))
+                .foregroundStyle(palette.accentForeground(isDark: isDark))
+                .padding(.horizontal, SequoiaSpacing.md)
+                .padding(.vertical, SequoiaSpacing.xs)
+                .background(radius.innerShape.fill(palette.accent(isDark: isDark)))
+                .help("Reload the video tab to restore playback")
+                .accessibilityLabel("Reload Video Tab")
+                .accessibilityIdentifier("sequoia.banner.videoRecovery.reloadTab")
+
+                Button {
+                    engine.dismissFloatingVideoStatusNotice()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: SequoiaTypography.micro, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: SequoiaOverlayMetrics.hudCompactButtonSize, height: SequoiaOverlayMetrics.hudCompactButtonSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss video recovery notice")
+                .accessibilityLabel("Dismiss video recovery notice")
+                .accessibilityIdentifier("sequoia.banner.videoRecovery.dismiss")
+            }
+        }
+        .padding(.horizontal, SequoiaSpacing.md)
+        .padding(.vertical, SequoiaSpacing.sm)
+        .frame(maxWidth: SequoiaOverlayMetrics.bannerMaxWidth)
+        .background(radius.outerShape.fill(theme.dialogSurface.color))
+        .overlay(radius.outerShape.strokeBorder(theme.dialogBorder.color, lineWidth: 1))
+        .shadow(color: Color.black.opacity(isDark ? 0.35 : 0.12), radius: 10, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sequoia.banner.floatingVideoNotice")
+    }
+
     private func statusBanner(
         icon: String,
         iconColor: Color,
@@ -745,26 +985,27 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
         let radius = settings.cornerRadiusID
         let palette = settings.paletteID.tokens
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: SequoiaSpacing.sm) {
             Image(systemName: icon)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: SequoiaTypography.footnote, weight: .semibold))
                 .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
 
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: SequoiaTypography.footnote, weight: .medium))
                 .foregroundStyle(theme.textPrimary)
                 .lineLimit(2)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: SequoiaSpacing.sm)
 
             Button(actionTitle, action: action)
                 .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: SequoiaTypography.caption, weight: .semibold))
                 .foregroundStyle(
                     isProminent ? palette.accentForeground(isDark: isDark) : theme.textPrimary
                 )
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, SequoiaSpacing.md)
+                .padding(.vertical, SequoiaSpacing.xs)
                 .background(
                     radius.innerShape.fill(
                         isProminent ? palette.accent(isDark: isDark) : theme.controlHoverFill.color
@@ -776,9 +1017,12 @@ public struct BrowserShellView<ExtraOverlay: View>: View {
                         lineWidth: 1
                     )
                 )
+                .help(actionTitle)
+                .accessibilityLabel(actionTitle)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, SequoiaSpacing.md)
+        .padding(.vertical, SequoiaSpacing.sm)
+        .frame(maxWidth: SequoiaOverlayMetrics.bannerMaxWidth)
         .background(
             radius.outerShape.fill(theme.dialogSurface.color)
         )
@@ -884,5 +1128,245 @@ public extension BrowserShellView where ExtraOverlay == EmptyView {
             onBookmarkCurrentTab: onBookmarkCurrentTab,
             extraOverlay: { EmptyView() }
         )
+    }
+}
+
+// MARK: - Phase 6.1 Camera & Microphone Permission Prompt Overlay (A94)
+
+public enum MediaPermissionAccessibilityID {
+    public static let prompt = "sequoia.mediaPermission.prompt"
+    public static let deny = "sequoia.mediaPermission.deny"
+    public static let allowOnce = "sequoia.mediaPermission.allowOnce"
+    public static let allowSite = "sequoia.mediaPermission.allowSite"
+}
+
+@MainActor
+public struct MediaPermissionPromptSheetView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    public let prompt: PendingMediaPermissionPrompt
+    public let activeSpaceName: String
+    public let settings: BrowserSettings
+    public let isDark: Bool
+    public let onDecision: (SitePermissionDecision) -> Void
+
+    public init(
+        prompt: PendingMediaPermissionPrompt,
+        activeSpaceName: String,
+        settings: BrowserSettings,
+        isDark: Bool,
+        onDecision: @escaping (SitePermissionDecision) -> Void
+    ) {
+        self.prompt = prompt
+        self.activeSpaceName = activeSpaceName
+        self.settings = settings
+        self.isDark = isDark
+        self.onDecision = onDecision
+    }
+
+    private var radius: CornerRadiusID { settings.cornerRadiusID }
+    private var palette: SequoiaPaletteTokens { settings.paletteID.tokens }
+    private var theme: SequoiaThemeTokens { SequoiaThemeTokens.tokens(isDark: isDark) }
+    private var accentColor: Color { palette.accent(isDark: isDark) }
+    private var accentForeground: Color { palette.accentForeground(isDark: isDark) }
+    private var isHighContrast: Bool { colorSchemeContrast == .increased }
+
+    public var body: some View {
+        let dialogShape = RoundedRectangle(cornerRadius: radius.dialogCornerRadius, style: .continuous)
+        let privatePurple = Color(hex: isDark ? "#C084FC" : "#7E22CE")
+
+        ZStack {
+            theme.dialogBackdrop.color
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onDecision(.deny)
+                }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: SequoiaSpacing.md) {
+                HStack(alignment: .top, spacing: SequoiaSpacing.md) {
+                    ZStack {
+                        radius.innerShape
+                            .fill(palette.accentSoft(isDark: isDark))
+                            .frame(width: 38, height: 38)
+
+                        resourceIcon
+                            .foregroundStyle(accentColor)
+                    }
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: SequoiaSpacing.xxs) {
+                        Text("Allow \(prompt.origin) to use your \(prompt.resource.displayName)?")
+                            .font(.system(size: SequoiaTypography.subheadline, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(prompt.origin)
+                            .font(.system(size: SequoiaTypography.caption, weight: .regular, design: .monospaced))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                HStack(spacing: SequoiaSpacing.xs) {
+                    Image(systemName: prompt.isPrivate ? "eye.slash.fill" : "circle.fill")
+                        .font(.system(size: prompt.isPrivate ? SequoiaTypography.micro : 7, weight: .semibold))
+                        .foregroundStyle(prompt.isPrivate ? privatePurple : theme.textSecondary)
+                        .accessibilityHidden(true)
+
+                    Text(
+                        prompt.isPrivate
+                            ? "Private session — temporary only"
+                            : "\(activeSpaceName) Space"
+                    )
+                    .font(.system(size: SequoiaTypography.caption, weight: .medium))
+                    .foregroundStyle(prompt.isPrivate ? privatePurple : theme.textSecondary)
+                }
+                .padding(.horizontal, SequoiaSpacing.sm)
+                .padding(.vertical, SequoiaSpacing.xxs)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            prompt.isPrivate
+                                ? privatePurple.opacity(isDark ? 0.16 : 0.10)
+                                : theme.controlFill.color
+                        )
+                )
+
+                Text(
+                    prompt.canPersistSiteChoice
+                        ? "You can revoke site permissions anytime in Settings or stop active capture from the address bar."
+                        : "Permissions granted in Private Browsing are never saved and expire when this session closes."
+                )
+                .font(.system(size: SequoiaTypography.caption))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Rectangle()
+                    .fill(theme.subtleDivider.color)
+                    .frame(height: 1)
+
+                HStack(spacing: SequoiaSpacing.sm) {
+                    Button {
+                        onDecision(.deny)
+                    } label: {
+                        Text("Don't Allow")
+                            .font(.system(size: SequoiaTypography.footnote, weight: .medium))
+                            .foregroundStyle(theme.textPrimary)
+                            .padding(.horizontal, SequoiaSpacing.md)
+                            .padding(.vertical, SequoiaSpacing.xs)
+                            .background(radius.innerShape.fill(theme.controlFill.color))
+                            .overlay(radius.innerShape.strokeBorder(theme.controlBorder.color, lineWidth: 1))
+                            .contentShape(radius.innerShape)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Deny \(prompt.resource.displayName) access")
+                    .accessibilityLabel("Don't Allow \(prompt.resource.displayName)")
+                    .accessibilityIdentifier(MediaPermissionAccessibilityID.deny)
+
+                    Spacer(minLength: SequoiaSpacing.xxs)
+
+                    Button {
+                        onDecision(.allowOnce)
+                    } label: {
+                        Text("Allow Once")
+                            .font(.system(size: SequoiaTypography.footnote, weight: .semibold))
+                            .foregroundStyle(
+                                prompt.canPersistSiteChoice ? theme.textPrimary : accentForeground
+                            )
+                            .padding(.horizontal, SequoiaSpacing.md)
+                            .padding(.vertical, SequoiaSpacing.xs)
+                            .background(
+                                radius.innerShape.fill(
+                                    prompt.canPersistSiteChoice ? theme.controlHoverFill.color : accentColor
+                                )
+                            )
+                            .overlay(
+                                radius.innerShape.strokeBorder(
+                                    prompt.canPersistSiteChoice ? theme.controlBorder.color : Color.clear,
+                                    lineWidth: 1
+                                )
+                            )
+                            .contentShape(radius.innerShape)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Allow \(prompt.resource.displayName) for this visit only")
+                    .accessibilityLabel("Allow \(prompt.resource.displayName) Once")
+                    .accessibilityIdentifier(MediaPermissionAccessibilityID.allowOnce)
+
+                    if prompt.canPersistSiteChoice {
+                        Button {
+                            onDecision(.allow)
+                        } label: {
+                            Text("Allow for This Site")
+                                .font(.system(size: SequoiaTypography.footnote, weight: .semibold))
+                                .foregroundStyle(accentForeground)
+                                .padding(.horizontal, SequoiaSpacing.md)
+                                .padding(.vertical, SequoiaSpacing.xs)
+                                .background(radius.innerShape.fill(accentColor))
+                                .contentShape(radius.innerShape)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remember \(prompt.resource.displayName) permission for this site in \(activeSpaceName)")
+                        .accessibilityLabel("Allow \(prompt.resource.displayName) for This Site")
+                        .accessibilityIdentifier(MediaPermissionAccessibilityID.allowSite)
+                    }
+                }
+            }
+            .padding(SequoiaSpacing.xl)
+            .frame(maxWidth: SequoiaOverlayMetrics.modalCardMaxWidth)
+            .background(
+                ZStack {
+                    if reduceTransparency {
+                        dialogShape.fill(theme.windowBackground)
+                    } else {
+                        dialogShape.fill(.ultraThinMaterial)
+                        dialogShape.fill(theme.dialogSurface.color)
+                    }
+                }
+            )
+            .clipShape(dialogShape)
+            .overlay(
+                dialogShape.strokeBorder(
+                    theme.dialogBorder.color,
+                    lineWidth: isHighContrast ? 1.5 : 1
+                )
+            )
+            .shadow(
+                color: Color.black.opacity(isDark ? 0.62 : 0.26),
+                radius: 32,
+                y: 16
+            )
+            .padding(.horizontal, SequoiaSpacing.lg)
+        }
+        .onKeyPress(.escape) {
+            onDecision(.deny)
+            return .handled
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Camera and Microphone Permission Request")
+        .accessibilityIdentifier(MediaPermissionAccessibilityID.prompt)
+    }
+
+    @ViewBuilder
+    private var resourceIcon: some View {
+        switch prompt.resource {
+        case .camera:
+            Image(systemName: "video.fill")
+                .font(.system(size: 15, weight: .semibold))
+        case .microphone:
+            Image(systemName: "mic.fill")
+                .font(.system(size: 15, weight: .semibold))
+        case .cameraAndMicrophone:
+            HStack(spacing: 2.5) {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+        }
     }
 }

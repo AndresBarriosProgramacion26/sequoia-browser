@@ -575,7 +575,12 @@ public final class LoopbackFixtureServer: Sendable {
         // Control endpoints do not pollute page request counters.
         if request.method == "POST", request.rawPath.hasPrefix("/__register-media/") {
             let mediaName = String(request.rawPath.dropFirst("/__register-media/".count))
-            guard mediaName == "sample-16x9.mp4" || mediaName == "sample-9x16.mp4" else {
+            guard mediaName == "sample-16x9.mp4"
+                || mediaName == "sample-9x16.mp4"
+                || mediaName == "moving-16x9.mp4"
+                || mediaName == "moving-9x16.mp4"
+                || mediaName == "dark-moving-16x9.mp4"
+            else {
                 let response = FixtureHTTPResponse(
                     statusCode: 400,
                     headers: [
@@ -869,7 +874,11 @@ public final class LoopbackFixtureServer: Sendable {
                 showControls: false
             )
 
-        case "/media/sample-16x9.mp4", "/media/sample-9x16.mp4":
+        case "/media/sample-16x9.mp4",
+             "/media/sample-9x16.mp4",
+             "/media/moving-16x9.mp4",
+             "/media/moving-9x16.mp4",
+             "/media/dark-moving-16x9.mp4":
             let mediaName = String(path.dropFirst("/media/".count))
             guard let mediaData = state.withLock({ $0.registeredMedia[mediaName] }) else {
                 return FixtureHTTPResponse.text("Video fixture not registered", statusCode: 404)
@@ -931,6 +940,74 @@ public final class LoopbackFixtureServer: Sendable {
                 pathCount: pathCount,
                 loadID: loadID
             )
+
+        case "/phase61/youtube-realistic":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let isPortrait = queryParams["portrait"] == "1"
+            let autoplayUnmuted = queryParams["autoplayUnmuted"] == "1"
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"])
+                ?? (isPortrait ? "/media/moving-9x16.mp4" : "/media/moving-16x9.mp4")
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia Realistic YouTube Video"
+            return renderPhase61YouTubeRealisticPage(
+                title: customTitle,
+                videoSrc: videoSrc,
+                isPortrait: isPortrait,
+                autoplayUnmuted: autoplayUnmuted,
+                pathCount: pathCount,
+                loadID: loadID
+            )
+
+        case "/phase61/dirty-form":
+            return renderPhase61DirtyFormPage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase61/media-capture":
+            return renderPhase61MediaCapturePage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/dialogs":
+            return renderPhase62DialogsPage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/dark-moving-video":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let videoSrc = Self.validateSafeRedirect(queryParams["video"]) ?? "/media/dark-moving-16x9.mp4"
+            let customTitle = queryParams["title"].flatMap { $0.isEmpty ? nil : $0 } ?? "Sequoia Dark Moving Scene"
+            return renderPhase62DarkMovingVideoPage(
+                title: customTitle,
+                videoSrc: videoSrc,
+                pathCount: pathCount,
+                loadID: loadID
+            )
+
+        case "/phase62/upload-and-forms":
+            return renderPhase62UploadAndFormsPage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/upload-slow":
+            let payload = "{\"uploaded\":true,\"bytes\":\(request.bodyData.count)}"
+            return FixtureHTTPResponse(
+                statusCode: 200,
+                headers: [
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Cache-Control", "no-store"),
+                ],
+                body: Data(payload.utf8)
+            )
+
+        case "/phase62/auth-session":
+            let queryParams = Self.parseQueryParams(request.rawQuery)
+            let rawToken = queryParams["token"].flatMap { $0.isEmpty ? nil : $0 } ?? "seq_auth_62_default"
+            let filtered = rawToken.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
+            let safeToken = filtered.isEmpty ? "seq_auth_62_default" : filtered
+            return renderPhase62AuthSessionPage(token: safeToken, pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/auth-check":
+            let cookies = Self.parseCookieHeader(request.headers["cookie"])
+            let cookieToken = cookies["sequoia_p62_auth"] ?? ""
+            return renderPhase62AuthCheckPage(cookieToken: cookieToken, pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/auth-popup":
+            return renderPhase62AuthPopupPage(pathCount: pathCount, loadID: loadID)
+
+        case "/phase62/auth-logout":
+            return renderPhase62AuthLogoutPage(pathCount: pathCount, loadID: loadID)
 
         default:
             if path == "/a%20b" || path.hasPrefix("/a%20b/")
@@ -1635,6 +1712,7 @@ public final class LoopbackFixtureServer: Sendable {
               v.currentTime = 0;
               v.volume = muted ? 0.25 : 0.01;
               v.muted = muted;
+              v.dataset.sequoiaTestPlay = '1';
               return v.play().then(function () { return true; }).catch(function () { return false; });
             };
             window.pausePrimaryVideo = function () {
@@ -1713,6 +1791,7 @@ public final class LoopbackFixtureServer: Sendable {
               v.currentTime = 0;
               v.volume = muted ? 0.25 : 0.01;
               v.muted = muted;
+              v.dataset.sequoiaTestPlay = '1';
               return v.play().then(function () { return true; }).catch(function () { return false; });
             };
             window.pausePrimaryVideo = function () {
@@ -1795,6 +1874,732 @@ public final class LoopbackFixtureServer: Sendable {
         </html>
         """
         return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase61YouTubeRealisticPage(
+        title: String,
+        videoSrc: String,
+        isPortrait: Bool,
+        autoplayUnmuted: Bool,
+        pathCount: Int,
+        loadID: String
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedTitle = Self.escapeHTML(title)
+        let escapedSrc = Self.escapeHTML(videoSrc)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let playerW = isPortrait ? 460 : 720
+        let playerH = isPortrait ? 700 : 405
+        let videoW = isPortrait ? 360 : 640
+        let videoH = isPortrait ? 640 : 360
+        let loadToken = "p61-yt-\(loadID)"
+        let videoAttrs = autoplayUnmuted
+            ? "controls playsinline loop autoplay"
+            : "controls playsinline loop data-sequoia-test-play=\"1\""
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>\(escapedTitle)</title>
+          <style>
+            body { font-family: -apple-system, sans-serif; margin: 16px; background: #0f172a; color: #f8fafc; }
+            #page-click-counter { margin-top: 12px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+          </style>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1 id="video-title-heading">\(escapedTitle)</h1>
+          <p>Server: <span id="server-label">\(escapedLabel)</span> · Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="movie_player" class="html5-video-player" style="position:relative;width:\(playerW)px;height:\(playerH)px;overflow:hidden;background:#020617;">
+            <div class="html5-video-container" style="position:relative;">
+              <video id="primary-video" class="video-stream html5-main-video" style="position:absolute;left:140px;top:80px;width:\(videoW)px;height:\(videoH)px;" \(videoAttrs) preload="auto" src="\(escapedSrc)"></video>
+            </div>
+          </div>
+          <button id="page-click-counter" type="button">Interactive Page Button (<span id="click-count-label">0</span>)</button>
+          <script>
+            window.__loadToken = "\(Self.escapeJSString(loadToken))";
+            window.__pageClickCount = 0;
+            window.__videoEventLog = [];
+            (function () {
+              const v = document.getElementById('primary-video');
+              const startMs = performance.now();
+              function recordEvent(type, extra) {
+                const entry = Object.assign({
+                  t: Math.round(performance.now() - startMs),
+                  type: type,
+                  vis: document.visibilityState,
+                  paused: v ? v.paused : true,
+                  ct: v ? Math.round(v.currentTime * 1000) / 1000 : -1,
+                  readyState: v ? v.readyState : -1
+                }, extra || {});
+                window.__videoEventLog.push(entry);
+                if (window.__videoEventLog.length > 20) {
+                  window.__videoEventLog.shift();
+                }
+              }
+              if (v) {
+                const origPause = v.pause.bind(v);
+                v.pause = function () {
+                  recordEvent('jsPauseCall', { jsPauseCall: true });
+                  return origPause();
+                };
+                ['pause', 'play', 'playing', 'waiting', 'stalled', 'ended'].forEach(function (evName) {
+                  v.addEventListener(evName, function () { recordEvent(evName); });
+                });
+              }
+              document.addEventListener('visibilitychange', function () { recordEvent('visibilitychange'); });
+            })();
+            document.getElementById('page-click-counter').addEventListener('click', function () {
+              window.__pageClickCount += 1;
+              document.getElementById('click-count-label').textContent = String(window.__pageClickCount);
+            });
+            window.setBlackOccluder = function (enabled) {
+              const existing = document.getElementById('sequoia-test-black-occluder');
+              if (enabled) {
+                if (!existing) {
+                  const el = document.createElement('div');
+                  el.id = 'sequoia-test-black-occluder';
+                  el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;background:#000000;z-index:2147483647;pointer-events:none;';
+                  document.body.appendChild(el);
+                }
+              } else if (existing && existing.parentNode) {
+                existing.parentNode.removeChild(existing);
+              }
+              return Boolean(document.getElementById('sequoia-test-black-occluder'));
+            };
+            window.startPrimaryVideo = function (options) {
+              const v = document.getElementById('primary-video');
+              if (!v) return Promise.resolve(false);
+              const muted = Boolean(options && options.muted === true);
+              v.currentTime = 0;
+              v.volume = muted ? 0.25 : 0.01;
+              v.muted = muted;
+              return v.play().then(function () { return true; }).catch(function () { return false; });
+            };
+            window.pausePrimaryVideo = function () {
+              const v = document.getElementById('primary-video');
+              if (v) v.pause();
+              return true;
+            };
+            window.getVideoDiagnostics = function () {
+              const v = document.getElementById('primary-video');
+              const r = v ? v.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+              let totalFrames = 0;
+              if (v && typeof v.getVideoPlaybackQuality === 'function') {
+                const q = v.getVideoPlaybackQuality();
+                if (q && typeof q.totalVideoFrames === 'number') totalFrames = q.totalVideoFrames;
+              }
+              return {
+                paused: v ? v.paused : true,
+                muted: v ? v.muted : true,
+                currentTime: v ? v.currentTime : 0,
+                duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+                videoWidth: v ? v.videoWidth : 0,
+                videoHeight: v ? v.videoHeight : 0,
+                rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+                totalVideoFrames: totalFrames,
+                hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style')),
+                floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+                hasActiveClass: Boolean(document.documentElement && document.documentElement.classList.contains('sequoia-floating-active')),
+                clickCount: window.__pageClickCount
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase61DirtyFormPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Dirty Form Protection Fixture</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Unsaved Form Fixture</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <form id="draft-form" onsubmit="event.preventDefault(); window.__formSubmitted = true;">
+            <label for="draft-input">Title Draft</label>
+            <input id="draft-input" name="draft" type="text" value="" autocomplete="off" />
+            <label for="draft-notes">Notes</label>
+            <textarea id="draft-notes" name="notes" rows="4" cols="40"></textarea>
+            <button id="submit-draft" type="submit">Save Draft</button>
+          </form>
+          <script>
+            window.__formSubmitted = false;
+            window.typeDraft = function (inputText, notesText) {
+              const input = document.getElementById('draft-input');
+              const notes = document.getElementById('draft-notes');
+              if (input && typeof inputText === 'string') {
+                input.focus();
+                input.value = inputText;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              if (notes && typeof notesText === 'string') {
+                notes.value = notesText;
+                notes.dispatchEvent(new Event('input', { bubbles: true }));
+                notes.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              return true;
+            };
+            window.getDraftValues = function () {
+              return {
+                input: document.getElementById('draft-input')?.value || '',
+                notes: document.getElementById('draft-notes')?.value || ''
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase61MediaCapturePage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Media Capture Permission Fixture</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Media Capture Permission Fixture</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <p id="capture-status">idle</p>
+          <script>
+            window.requestTestCapture = function (constraints) {
+              const statusEl = document.getElementById('capture-status');
+              if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                if (statusEl) statusEl.textContent = 'unavailable';
+                return Promise.resolve('unavailable');
+              }
+              return navigator.mediaDevices.getUserMedia(constraints || { audio: true })
+                .then(function (stream) {
+                  stream.getTracks().forEach(function (t) { t.stop(); });
+                  if (statusEl) statusEl.textContent = 'granted';
+                  return 'granted';
+                })
+                .catch(function (err) {
+                  const msg = (err && err.name) ? err.name : 'denied';
+                  if (statusEl) statusEl.textContent = msg;
+                  return msg;
+                });
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62DialogsPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 JavaScript Dialogs (\(escapedLabel))</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>JavaScript Dialogs Fixture (\(escapedLabel))</h1>
+          <p>Origin: <span id="origin-label">\(escapedLabel)</span> · Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="dialog-result">idle</div>
+          <script>
+            window.__dialogResult = 'idle';
+            window.__dialogDone = false;
+            window.setDialogResult = function (val) {
+              window.__dialogResult = val;
+              window.__dialogDone = true;
+              const el = document.getElementById('dialog-result');
+              if (el) el.textContent = val;
+              return val;
+            };
+            window.triggerAlert = function (msg) {
+              window.__dialogDone = false;
+              window.alert(String(msg || 'Sequoia alert'));
+              return window.setDialogResult('alert:' + String(msg || 'Sequoia alert'));
+            };
+            window.triggerConfirm = function (msg) {
+              window.__dialogDone = false;
+              const ok = window.confirm(String(msg || 'Sequoia confirm'));
+              return window.setDialogResult(ok ? 'confirm:ok' : 'confirm:cancel');
+            };
+            window.triggerPrompt = function (msg, defaultVal) {
+              window.__dialogDone = false;
+              const val = window.prompt(String(msg || 'Sequoia prompt'), defaultVal === undefined ? '' : String(defaultVal));
+              return window.setDialogResult(val === null ? 'prompt:cancel' : ('prompt:' + val));
+            };
+            window.scheduleDialog = function (kind, msg, defaultVal) {
+              window.__dialogDone = false;
+              window.__dialogResult = 'pending';
+              const el = document.getElementById('dialog-result');
+              if (el) el.textContent = 'pending';
+              setTimeout(function () {
+                if (kind === 'alert') window.triggerAlert(msg);
+                else if (kind === 'confirm') window.triggerConfirm(msg);
+                else if (kind === 'prompt') window.triggerPrompt(msg, defaultVal);
+              }, 10);
+              return true;
+            };
+            window.triggerPopupStorm = function (count) {
+              let opened = 0;
+              const n = Number(count) || 3;
+              for (let i = 0; i < n; i++) {
+                const w = window.open('/popup-target?storm=' + i, 'p62_storm_' + i, 'width=360,height=280');
+                if (w) opened += 1;
+              }
+              return opened;
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62DarkMovingVideoPage(
+        title: String,
+        videoSrc: String,
+        pathCount: Int,
+        loadID: String
+    ) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedTitle = Self.escapeHTML(title)
+        let escapedSrc = Self.escapeHTML(videoSrc)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let loadToken = "p62-dark-\(loadID)"
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>\(escapedTitle)</title>
+          <style>
+            body { font-family: -apple-system, sans-serif; margin: 16px; background: #05070d; color: #cbd5e1; }
+          </style>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1 id="video-title-heading">\(escapedTitle)</h1>
+          <p>Server: <span id="server-label">\(escapedLabel)</span> · Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="movie_player" class="html5-video-player" style="position:relative;width:680px;height:384px;overflow:hidden;background:#02040a;">
+            <div class="html5-video-container" style="position:relative;">
+              <video id="primary-video" class="video-stream html5-main-video" style="position:relative;width:640px;height:360px;" controls playsinline loop data-sequoia-test-play="1" preload="auto" src="\(escapedSrc)"></video>
+            </div>
+          </div>
+          <script>
+            window.__loadToken = "\(Self.escapeJSString(loadToken))";
+            window.setBlackOccluder = function (enabled) {
+              const existing = document.getElementById('sequoia-test-black-occluder');
+              if (enabled) {
+                if (!existing) {
+                  const el = document.createElement('div');
+                  el.id = 'sequoia-test-black-occluder';
+                  el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;background:#000000;z-index:2147483647;pointer-events:none;';
+                  document.body.appendChild(el);
+                }
+              } else if (existing && existing.parentNode) {
+                existing.parentNode.removeChild(existing);
+              }
+              return Boolean(document.getElementById('sequoia-test-black-occluder'));
+            };
+            window.startPrimaryVideo = function (options) {
+              const v = document.getElementById('primary-video');
+              if (!v) return Promise.resolve(false);
+              const muted = Boolean(options && options.muted === true);
+              v.currentTime = 0;
+              v.volume = muted ? 0.25 : 0.01;
+              v.muted = muted;
+              return v.play().then(function () { return true; }).catch(function () { return false; });
+            };
+            window.pausePrimaryVideo = function () {
+              const v = document.getElementById('primary-video');
+              if (v) v.pause();
+              return true;
+            };
+            window.getVideoDiagnostics = function () {
+              const v = document.getElementById('primary-video');
+              const r = v ? v.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+              let totalFrames = 0;
+              if (v && typeof v.getVideoPlaybackQuality === 'function') {
+                const q = v.getVideoPlaybackQuality();
+                if (q && typeof q.totalVideoFrames === 'number') totalFrames = q.totalVideoFrames;
+              }
+              return {
+                paused: v ? v.paused : true,
+                muted: v ? v.muted : true,
+                currentTime: v ? v.currentTime : 0,
+                duration: v && Number.isFinite(v.duration) ? v.duration : 0,
+                videoWidth: v ? v.videoWidth : 0,
+                videoHeight: v ? v.videoHeight : 0,
+                rect: { x: r.x, y: r.y, width: r.width, height: r.height },
+                totalVideoFrames: totalFrames,
+                hasFloatingStyle: Boolean(document.getElementById('sequoia-floating-video-style')),
+                floatingAttr: Boolean(document.querySelector('[data-sequoia-floating-target="1"]')),
+                hasActiveClass: Boolean(document.documentElement && document.documentElement.classList.contains('sequoia-floating-active'))
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62UploadAndFormsPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 Upload &amp; Forms Fixture</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Upload &amp; Rich Forms Fixture</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <form id="upload-form" method="POST" action="/phase62/upload-slow" enctype="multipart/form-data">
+            <div>
+              <label for="text-input">Text</label>
+              <input id="text-input" name="text" type="text" value="" autocomplete="off" />
+            </div>
+            <div>
+              <label for="notes-area">Textarea</label>
+              <textarea id="notes-area" name="notes" rows="3" cols="40"></textarea>
+            </div>
+            <div>
+              <label for="priority-select">Priority</label>
+              <select id="priority-select" name="priority">
+                <option value="low" selected>Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+            <div>
+              <label for="rich-editor">ContentEditable</label>
+              <div id="rich-editor" contenteditable="true" style="min-height:40px;border:1px solid #666;padding:6px;"></div>
+            </div>
+            <div>
+              <label for="file-input">Attachment</label>
+              <input id="file-input" name="attachment" type="file" />
+            </div>
+            <button id="upload-submit" type="submit">Upload</button>
+          </form>
+          <div id="upload-status">idle</div>
+          <script>
+            window.__uploadInFlight = false;
+            window.__uploadFinished = false;
+            window.editControl = function (kind, value) {
+              if (kind === 'text') {
+                const el = document.getElementById('text-input');
+                if (!el) return false;
+                el.focus();
+                el.value = String(value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              }
+              if (kind === 'textarea') {
+                const el = document.getElementById('notes-area');
+                if (!el) return false;
+                el.focus();
+                el.value = String(value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              }
+              if (kind === 'select') {
+                const el = document.getElementById('priority-select');
+                if (!el) return false;
+                el.focus();
+                el.value = String(value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              }
+              if (kind === 'contenteditable') {
+                const el = document.getElementById('rich-editor');
+                if (!el) return false;
+                el.focus();
+                el.textContent = String(value);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                return true;
+              }
+              return false;
+            };
+            window.selectSyntheticFile = function (filename, content) {
+              const input = document.getElementById('file-input');
+              if (!input || typeof DataTransfer === 'undefined') return false;
+              const dt = new DataTransfer();
+              const file = new File([String(content || 'synthetic payload')], String(filename || 'report.txt'), { type: 'text/plain' });
+              dt.items.add(file);
+              input.files = dt.files;
+              input.dispatchEvent(new Event('change', { bubbles: true }));
+              return input.files.length > 0;
+            };
+            window.startSlowUploadFetch = function (delayMs) {
+              const fd = new FormData(document.getElementById('upload-form'));
+              window.__uploadInFlight = true;
+              window.__uploadFinished = false;
+              const statusEl = document.getElementById('upload-status');
+              if (statusEl) statusEl.textContent = 'uploading';
+              fetch('/phase62/upload-slow?delayMs=' + String(delayMs || 1200), {
+                method: 'POST',
+                body: fd
+              }).then(function () {
+                window.__uploadInFlight = false;
+                window.__uploadFinished = true;
+                if (statusEl) statusEl.textContent = 'done';
+              }).catch(function () {
+                window.__uploadInFlight = false;
+                if (statusEl) statusEl.textContent = 'error';
+              });
+              return true;
+            };
+            window.getControlValues = function () {
+              const fileInput = document.getElementById('file-input');
+              return {
+                text: document.getElementById('text-input')?.value || '',
+                textarea: document.getElementById('notes-area')?.value || '',
+                select: document.getElementById('priority-select')?.value || '',
+                contenteditable: document.getElementById('rich-editor')?.textContent || '',
+                fileCount: fileInput && fileInput.files ? fileInput.files.length : 0
+              };
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62AuthSessionPage(token: String, pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let jsToken = Self.escapeJSString(token)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 Auth Session Seeded</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Auth Session Seeded</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="auth-status">seeding</div>
+          <script>
+            window.__p62AuthReady = false;
+            window.__p62AuthToken = "\(jsToken)";
+            (function () {
+              const tok = "\(jsToken)";
+              try { localStorage.setItem('sequoia_p62_ls', tok); } catch (e) {}
+              const req = indexedDB.open('sequoia_p62_idb', 1);
+              req.onupgradeneeded = function () {
+                const db = req.result;
+                if (!db.objectStoreNames.contains('sessions')) {
+                  db.createObjectStore('sessions');
+                }
+              };
+              req.onsuccess = function () {
+                const db = req.result;
+                const tx = db.transaction('sessions', 'readwrite');
+                tx.objectStore('sessions').put({ token: tok }, 'current');
+                tx.oncomplete = function () {
+                  db.close();
+                  window.__p62AuthReady = true;
+                  const el = document.getElementById('auth-status');
+                  if (el) el.textContent = 'seeded:' + tok;
+                };
+                tx.onerror = function () {
+                  db.close();
+                  window.__p62AuthReady = true;
+                };
+              };
+              req.onerror = function () {
+                window.__p62AuthReady = true;
+              };
+            })();
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(
+            html,
+            extraHeaders: [
+                ("Set-Cookie", "sequoia_p62_auth=\(token); Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"),
+            ]
+        )
+    }
+
+    private func renderPhase62AuthCheckPage(cookieToken: String, pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedCookie = Self.escapeHTML(cookieToken)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let jsCookie = Self.escapeJSString(cookieToken)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 Auth Check</title>
+        </head>
+        <body data-server-label="\(escapedLabel)" data-cookie-token="\(escapedCookie)">
+          <h1>Auth Session Check</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="cookie-token">\(escapedCookie)</div>
+          <script>
+            window.__p62ServerCookie = "\(jsCookie)";
+            window.readAuthCheck = function () {
+              let lsVal = '';
+              try { lsVal = localStorage.getItem('sequoia_p62_ls') || ''; } catch (e) {}
+              return new Promise(function (resolve) {
+                const req = indexedDB.open('sequoia_p62_idb', 1);
+                req.onupgradeneeded = function () {
+                  const db = req.result;
+                  if (!db.objectStoreNames.contains('sessions')) {
+                    db.createObjectStore('sessions');
+                  }
+                };
+                req.onsuccess = function () {
+                  const db = req.result;
+                  if (!db.objectStoreNames.contains('sessions')) {
+                    db.close();
+                    resolve({ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' });
+                    return;
+                  }
+                  const tx = db.transaction('sessions', 'readonly');
+                  const getReq = tx.objectStore('sessions').get('current');
+                  getReq.onsuccess = function () {
+                    const val = getReq.result && getReq.result.token ? String(getReq.result.token) : '';
+                    db.close();
+                    resolve({ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: val });
+                  };
+                  getReq.onerror = function () {
+                    db.close();
+                    resolve({ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' });
+                  };
+                };
+                req.onerror = function () {
+                  resolve({ cookieToken: window.__p62ServerCookie, localStorageToken: lsVal, indexedDBToken: '' });
+                };
+              });
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62AuthPopupPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 Auth Popup Opener</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Auth Popup Opener</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <button id="open-auth-popup" type="button" onclick="window.openAuthPopup('seq_popup_auth_62')">Sign In via Popup</button>
+          <script>
+            window.openAuthPopup = function (token) {
+              const tok = encodeURIComponent(String(token || 'seq_popup_auth_62'));
+              const w = window.open('/phase62/auth-session?token=' + tok, 'p62_auth_popup', 'width=420,height=480');
+              return Boolean(w);
+            };
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(html)
+    }
+
+    private func renderPhase62AuthLogoutPage(pathCount: Int, loadID: String) -> FixtureHTTPResponse {
+        let escapedLabel = Self.escapeHTML(label)
+        let escapedLoadID = Self.escapeHTML(loadID)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <title>Phase 6.2 Auth Logout</title>
+        </head>
+        <body data-server-label="\(escapedLabel)">
+          <h1>Auth Logged Out</h1>
+          <p>Request: <span id="request-count">\(pathCount)</span> · Load ID: <span id="load-id">\(escapedLoadID)</span></p>
+          <div id="logout-status">clearing</div>
+          <script>
+            window.__p62LogoutDone = false;
+            (function () {
+              try { localStorage.removeItem('sequoia_p62_ls'); } catch (e) {}
+              const req = indexedDB.open('sequoia_p62_idb', 1);
+              req.onupgradeneeded = function () {
+                const db = req.result;
+                if (!db.objectStoreNames.contains('sessions')) {
+                  db.createObjectStore('sessions');
+                }
+              };
+              req.onsuccess = function () {
+                const db = req.result;
+                const tx = db.transaction('sessions', 'readwrite');
+                tx.objectStore('sessions').delete('current');
+                tx.oncomplete = function () {
+                  db.close();
+                  window.__p62LogoutDone = true;
+                  const el = document.getElementById('logout-status');
+                  if (el) el.textContent = 'logged-out';
+                };
+                tx.onerror = function () {
+                  db.close();
+                  window.__p62LogoutDone = true;
+                };
+              };
+              req.onerror = function () {
+                window.__p62LogoutDone = true;
+              };
+            })();
+          </script>
+        </body>
+        </html>
+        """
+        return FixtureHTTPResponse.html(
+            html,
+            extraHeaders: [
+                ("Set-Cookie", "sequoia_p62_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+            ]
+        )
+    }
+
+    private static func parseCookieHeader(_ header: String?) -> [String: String] {
+        guard let header, !header.isEmpty else { return [:] }
+        var result: [String: String] = [:]
+        for pair in header.split(separator: ";") {
+            let trimmed = pair.trimmingCharacters(in: .whitespaces)
+            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            let value = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                result[key] = value
+            }
+        }
+        return result
     }
 
     // MARK: - HTTP Response Sending

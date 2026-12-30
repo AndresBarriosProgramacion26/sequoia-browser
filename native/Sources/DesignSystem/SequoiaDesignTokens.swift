@@ -449,6 +449,10 @@ public extension CornerRadiusID {
     var startInputCornerRadius: CGFloat {
         max(outerCGFloat + 2, 10)
     }
+
+    var floatingOverlayCornerRadius: CGFloat {
+        max(outerCGFloat + 2, SequoiaLayoutMetrics.windowCornerRadius)
+    }
 }
 
 // MARK: - Motion Curves (135ms cubic-bezier(0.16, 1, 0.3, 1))
@@ -481,6 +485,45 @@ public enum SequoiaLayoutMetrics {
     public static let trafficLightsSidebarLeadingInset: CGFloat = 68
     public static let trafficLightsTopBarLeadingInset: CGFloat = 74
     public static let windowCornerRadius: CGFloat = 12
+    public static let minWindowWidth: CGFloat = 640
+    public static let minWindowHeight: CGFloat = 460
+}
+
+// MARK: - Named Spacing, Typography & Overlay Tokens (DESIGN.md §4.4)
+
+public enum SequoiaSpacing {
+    public static let xxs: CGFloat = 4
+    public static let xs: CGFloat = 6
+    public static let sm: CGFloat = 8
+    public static let md: CGFloat = 12
+    public static let lg: CGFloat = 16
+    public static let xl: CGFloat = 20
+    public static let xxl: CGFloat = 24
+}
+
+public enum SequoiaTypography {
+    public static let micro: CGFloat = 10
+    public static let caption: CGFloat = 11
+    public static let footnote: CGFloat = 12
+    public static let body: CGFloat = 13
+    public static let subheadline: CGFloat = 14
+    public static let headline: CGFloat = 15
+    public static let title: CGFloat = 18
+}
+
+public enum SequoiaOverlayMetrics {
+    public static let floatingDefaultWidth: CGFloat = 320
+    public static let floatingMinWidth: CGFloat = 240
+    public static let floatingMaxWidth: CGFloat = 640
+    public static let floatingMaxWidthRatio: CGFloat = 0.45
+    public static let viewportEdgeInset: CGFloat = 16
+    public static let floatingCompactWidthThreshold: CGFloat = 265
+    public static let floatingResizeGripClearance: CGFloat = 26
+    public static let hudButtonSize: CGFloat = 28
+    public static let hudCompactButtonSize: CGFloat = 26
+    public static let hudVolumeSliderWidth: CGFloat = 54
+    public static let bannerMaxWidth: CGFloat = 540
+    public static let modalCardMaxWidth: CGFloat = 420
 }
 
 public extension BrowserSpace {

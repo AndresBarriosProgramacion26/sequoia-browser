@@ -12,6 +12,7 @@ final class Phase51FloatingVideoUITests: XCTestCase {
         let engines = createdEngines
         createdEngines.removeAll()
         for engine in engines {
+            await engine.shutdownAndCloseStorage()
             await engine.registry.removeAllTrackedPersistentStores()
         }
         try await super.tearDown()
@@ -24,7 +25,11 @@ final class Phase51FloatingVideoUITests: XCTestCase {
             XCTAssertFalse(BrowserSpace.productionSeedIDs.contains(space.id))
         }
         let tabStore = TabStore(spaces: disposableSpaces, activeSpaceID: disposableSpaces[0].id)
-        let engine = BrowserEngine(runtime: runtime, tabStore: tabStore)
+        let engine = BrowserEngine(
+            runtime: runtime,
+            tabStore: tabStore,
+            registry: EphemeralUITestWebViewRegistry()
+        )
         createdEngines.append(engine)
         return engine
     }
@@ -78,6 +83,7 @@ final class Phase51FloatingVideoUITests: XCTestCase {
         XCTAssertEqual(FloatingVideoAccessibilityID.scrubber, "sequoia.floatingVideo.scrubber")
         XCTAssertEqual(FloatingVideoAccessibilityID.liveBadge, "sequoia.floatingVideo.liveBadge")
         XCTAssertEqual(FloatingVideoAccessibilityID.resizeHandle, "sequoia.floatingVideo.resizeHandle")
+        XCTAssertEqual(FloatingVideoAccessibilityID.interactMode, "sequoia.floatingVideo.interactMode")
 
         // Finite playing video
         let finite = makeSampleSession(currentTime: 60, duration: 240, isLive: false)

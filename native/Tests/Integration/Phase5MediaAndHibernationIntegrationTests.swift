@@ -40,6 +40,9 @@ private struct Phase5ShellTestHostView: View {
 
 @MainActor
 final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
+
     private var fixtures: FixtureEnvironment!
     private var testWindow: NSWindow?
     private var containerView: WebViewContainerView?
@@ -93,23 +96,29 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
             controller.shutdown()
         }
 
-        // Step 3: Shut down engines, close SQLite pools via engine storage, and remove tracked WebKit stores.
+        // Step 3: Clear website data ONLY for tracked persistent stores actually instantiated,
+        // shut down engines, close SQLite pools, and remove only non-shared tracked stores.
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var nonSharedTrackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
             engine.onWebMediaSnapshot = nil
             engine.onWebMediaCleared = nil
-            for spaceID in disposableSpaceIDs {
+            engine.onActiveBrowsingIdentityChanged = nil
+            let trackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            for spaceID in trackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
+                if !Self.sharedDisposableSpaceIDs.contains(spaceID) {
+                    nonSharedTrackedStoreIDs.insert(spaceID)
+                }
             }
             await engine.shutdownAndCloseStorage()
-            await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 4: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 4: Remove any non-shared tracked disposable WKWebsiteDataStore identifiers.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in nonSharedTrackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -144,7 +153,7 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, music) = makeWiredEngineAndMusic(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -248,7 +257,7 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, music) = makeWiredEngineAndMusic(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -329,7 +338,7 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
     // MARK: - Test 3: Web Media & MusicController Survive Layout Switches With Zero Reloads
 
     func testWebMediaAndMusicControllerSurviveLayoutSwitchesWithZeroReloads() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, music, host, window) = makeHostedShellWithMusic(
             spaces: spaces,
@@ -397,7 +406,7 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, _) = makeWiredEngineAndMusic(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -538,6 +547,10 @@ final class Phase5MediaAndHibernationIntegrationTests: XCTestCase {
             commandDispatcher: engine,
             enableSystemNowPlaying: false
         )
+        music.setAuthorizedBrowsingIdentity(engine.activeTab.identity)
+        engine.onActiveBrowsingIdentityChanged = { [weak music] identity in
+            music?.setAuthorizedBrowsingIdentity(identity)
+        }
         engine.onWebMediaSnapshot = { [weak music] snapshot in
             music?.handleWebMediaSnapshot(snapshot)
         }

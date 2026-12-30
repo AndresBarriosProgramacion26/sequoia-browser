@@ -64,6 +64,9 @@ private struct Phase31ShellTestHostView: View {
 
 @MainActor
 final class Phase31AuthAndPerformanceTests: XCTestCase {
+    private static let sharedDisposableSpaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds()
+    private static let sharedDisposableSpaceIDs: Set<UUID> = Set(sharedDisposableSpaces.map(\.id))
+
     private var fixtures: FixtureEnvironment!
     private var testWindow: NSWindow?
     private var containerView: WebViewContainerView?
@@ -112,22 +115,26 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         shellHostingView = nil
         shellHostState = nil
 
-        // Step 2: Drain pending persistence, tear down WebViews, close engine storage,
-        // and remove tracked persistent stores.
+        // Step 2: Clear website data ONLY for tracked persistent stores actually instantiated,
+        // tear down WebViews, close engine storage, and remove only non-shared tracked stores.
         var enginesToTeardown = activeEngines
         activeEngines.removeAll()
+        var nonSharedTrackedStoreIDs = Set<UUID>()
         for engine in enginesToTeardown {
-            for spaceID in disposableSpaceIDs {
+            let trackedIDs = engine.registry.trackedPersistentStoreIdentifiers
+            for spaceID in trackedIDs {
                 await engine.clearWebsiteData(for: .space(spaceID))
+                if !Self.sharedDisposableSpaceIDs.contains(spaceID) {
+                    nonSharedTrackedStoreIDs.insert(spaceID)
+                }
             }
             await engine.shutdownAndCloseStorage()
-            await engine.registry.removeAllTrackedPersistentStores()
         }
 
-        // Step 3: Remove any remaining disposable WKWebsiteDataStore identifiers.
+        // Step 3: Remove any non-shared tracked disposable WKWebsiteDataStore identifiers.
         await drainMainRunLoop(milliseconds: 50)
-        for spaceID in disposableSpaceIDs {
-            try? await WKWebsiteDataStore.remove(forIdentifier: spaceID)
+        for storeID in nonSharedTrackedStoreIDs where !BrowserSpace.productionSeedIDs.contains(storeID) {
+            try? await WKWebsiteDataStore.remove(forIdentifier: storeID)
         }
         disposableSpaceIDs.removeAll()
 
@@ -199,7 +206,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p31-a42")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -432,7 +439,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         isolatedPrefStores.append(prefs)
         prefs.saveSettings(.default)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let engID = spaces[0].id
         let designID = spaces[1].id
 
@@ -612,7 +619,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "p31-a45")
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -713,7 +720,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     // MARK: - A33: 20-Cycle Presented-Frame Layout Settlement & Silent Media Continuity Benchmark
 
     func testA33TwentyCycleLayoutSettlementAndMediaContinuityBenchmark() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let (engine, host, window) = makeHostedShell(
             spaces: spaces,
             activeSpaceID: spaces[0].id,
@@ -824,7 +831,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
         let dbURL = tempRoot.appendingPathComponent("sequoia.sqlite")
         let db = try makeTrackedDatabase(at: dbURL)
 
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let engine = makeDisposableEngine(spaces: spaces, activeSpaceID: spaceID, storage: db)
         await engine.persistSessionNow()
@@ -945,7 +952,7 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     // MARK: - A36: 50 Resident-Tab Switches Latency Benchmark
 
     func testA36FiftyResidentTabSwitchesBenchmark() async throws {
-        let spaces = BrowserSpace.makeDisposableTestSeeds()
+        let spaces = Self.sharedDisposableSpaces
         let spaceID = spaces[0].id
         let (engine, host, window) = makeHostedShell(
             spaces: spaces,
@@ -1224,21 +1231,22 @@ final class Phase31AuthAndPerformanceTests: XCTestCase {
     }
 
     private func makeDisposableEngine(
-        spaces: [BrowserSpace] = BrowserSpace.makeDisposableTestSeeds(),
+        spaces: [BrowserSpace]? = nil,
         activeSpaceID: UUID? = nil,
         storage: BrowserStorageManaging = NoOpBrowserStorage(),
         settings: BrowserSettings = .default
     ) -> BrowserEngine {
+        let resolvedSpaces = spaces ?? Self.sharedDisposableSpaces
         XCTAssertTrue(
-            BrowserSpace.productionSeedIDs.isDisjoint(with: Set(spaces.map(\.id))),
+            BrowserSpace.productionSeedIDs.isDisjoint(with: Set(resolvedSpaces.map(\.id))),
             "Phase 3.1 tests must exclusively use disposable Space UUIDs"
         )
-        for space in spaces where !disposableSpaceIDs.contains(space.id) {
+        for space in resolvedSpaces where !disposableSpaceIDs.contains(space.id) {
             disposableSpaceIDs.append(space.id)
         }
-        let resolvedActiveID = activeSpaceID ?? spaces[0].id
+        let resolvedActiveID = activeSpaceID ?? resolvedSpaces[0].id
         let runtime = RuntimeEnvironment(mode: .hostedTest(sessionID: UUID()), identity: .expected)
-        let tabStore = TabStore(spaces: spaces, activeSpaceID: resolvedActiveID)
+        let tabStore = TabStore(spaces: resolvedSpaces, activeSpaceID: resolvedActiveID)
         let engine = BrowserEngine(
             runtime: runtime,
             tabStore: tabStore,

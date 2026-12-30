@@ -12,6 +12,12 @@ public struct TabHibernationInput: Sendable, Equatable {
     public let hasUnsavedFormInput: Bool
     public let hasActiveAuthPopupRelationship: Bool
     public let isFloatingVideoSource: Bool
+    public let isSystemPiP: Bool
+    public let isElementFullscreen: Bool
+    public let isTransitioningMedia: Bool
+    public let hasActivePermissionPrompt: Bool
+    public let isNavigating: Bool
+    public let hasScreenShareOrUpload: Bool
     public let isActivityVerifiedIdle: Bool
     public let autoEvictionEnabled: Bool
 
@@ -25,6 +31,12 @@ public struct TabHibernationInput: Sendable, Equatable {
         hasUnsavedFormInput: Bool = false,
         hasActiveAuthPopupRelationship: Bool = false,
         isFloatingVideoSource: Bool = false,
+        isSystemPiP: Bool = false,
+        isElementFullscreen: Bool = false,
+        isTransitioningMedia: Bool = false,
+        hasActivePermissionPrompt: Bool = false,
+        isNavigating: Bool = false,
+        hasScreenShareOrUpload: Bool = false,
         isActivityVerifiedIdle: Bool = false,
         autoEvictionEnabled: Bool = false
     ) {
@@ -37,6 +49,12 @@ public struct TabHibernationInput: Sendable, Equatable {
         self.hasUnsavedFormInput = hasUnsavedFormInput
         self.hasActiveAuthPopupRelationship = hasActiveAuthPopupRelationship
         self.isFloatingVideoSource = isFloatingVideoSource
+        self.isSystemPiP = isSystemPiP
+        self.isElementFullscreen = isElementFullscreen
+        self.isTransitioningMedia = isTransitioningMedia
+        self.hasActivePermissionPrompt = hasActivePermissionPrompt
+        self.isNavigating = isNavigating
+        self.hasScreenShareOrUpload = hasScreenShareOrUpload
         self.isActivityVerifiedIdle = isActivityVerifiedIdle
         self.autoEvictionEnabled = autoEvictionEnabled
     }
@@ -109,16 +127,20 @@ public struct TabHibernationPolicy: Sendable, Equatable {
         if input.tab.isPinned {
             reasons.insert(.pinnedTab)
         }
+        // A99: Private browsing tabs are EXPLICITLY excluded from automatic/scheduled/memory-pressure hibernation.
+        if input.tab.isPrivate {
+            reasons.insert(.privateSession)
+        }
         if input.tab.isPlayingAudio || (input.mediaSnapshot?.isPlaying == true) {
             reasons.insert(.playingAudioOrMedia)
         }
-        if input.isCapturingCameraOrMicrophone {
+        if input.isCapturingCameraOrMicrophone || input.tab.isCapturingCamera || input.tab.isCapturingMicrophone {
             reasons.insert(.capturingMedia)
         }
         if input.hasActiveDownloadForIdentity {
             reasons.insert(.activeDownload)
         }
-        if input.hasUnsavedFormInput {
+        if input.hasUnsavedFormInput || input.tab.hasUnsavedChanges {
             reasons.insert(.unsavedFormInput)
         }
         if input.hasActiveAuthPopupRelationship || Self.isAuthenticationURL(input.tab.url) {
@@ -126,6 +148,24 @@ public struct TabHibernationPolicy: Sendable, Equatable {
         }
         if input.isFloatingVideoSource {
             reasons.insert(.floatingVideoSource)
+        }
+        if input.isSystemPiP || (input.mediaSnapshot?.isSystemPiP == true) {
+            reasons.insert(.systemPiP)
+        }
+        if input.isElementFullscreen || (input.mediaSnapshot?.isElementFullscreen == true) {
+            reasons.insert(.elementFullscreen)
+        }
+        if input.isTransitioningMedia {
+            reasons.insert(.transitioningMedia)
+        }
+        if input.hasActivePermissionPrompt {
+            reasons.insert(.activePermissionPrompt)
+        }
+        if input.isNavigating {
+            reasons.insert(.activeNavigation)
+        }
+        if input.hasScreenShareOrUpload {
+            reasons.insert(.screenCaptureOrUpload)
         }
         if !input.isActivityVerifiedIdle {
             reasons.insert(.uncertainActivity)
