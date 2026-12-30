@@ -4,6 +4,48 @@ Run [the documented build and test commands](OPEN_SOURCE_STACK_AND_SETUP.md#buil
 
 **Evidence rule** — Each required check needs an observed result. Mark blocked or untested items explicitly. A compiler error, concurrency warning, missing test suite, security failure or loss of user data stops advancement. A temporary website outage is separate from a failing local fixture. Review outstanding risks with the owner before the next phase.
 
+## Check both fixture origins without Xcode
+
+From the repository root, run this with Python 3. It starts a fresh server, uses the two loopback URLs from its readiness file and requests `/page-a` only on A.
+
+```sh
+python3 - <<'PY'
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
+
+http = build_opener(ProxyHandler({}))
+with tempfile.TemporaryDirectory() as tmp:
+    ready = Path(tmp) / "ready.json"
+    server = subprocess.Popen([sys.executable, "native/Tests/Fixtures/fixture_server.py",
+                               "--ready-file", str(ready)])
+    try:
+        for _ in range(50):
+            if ready.exists() or server.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not ready.exists():
+            sys.exit("No ready file. Check the server output above.")
+        origins = json.loads(ready.read_text())
+        with http.open(origins["originA"] + "/page-a", timeout=5) as page:
+            page.read()
+        counts = []
+        for key in ("originA", "originB"):
+            with http.open(origins[key] + "/__stats", timeout=5) as stats:
+                counts.append(json.load(stats)["requests"].get("/page-a", 0))
+        print(f"A = {counts[0]}, B = {counts[1]}")
+        if counts != [1, 0]:
+            sys.exit("Unexpected request counts")
+    finally:
+        server.terminate()
+        server.wait()
+PY
+```
+
+Expect **A = 1, B = 0**. Control requests such as `/__stats` do not count. The check stops only its own child process and removes the temporary directory even on failure. If the ready file never appears, check the working directory and Python error output. If a port is busy, rerun the whole block to get fresh OS-assigned ports.
+
+This verifies independent counters only. Run `./native/Scripts/run-tests.sh` on a Mac for the WebKit suite, including first navigation and sign-in.
+
 ## Reuse checks in every phase
 
 - Read [the decision rules](AGENTS.md#reuse-before-implementation). Start with upstream tests and published behavior for the exact candidate version. Review the test runner, fixtures and scripts before executing them on the Mac. Run applicable tests locally. Record which suite ran, its revision and any unsupported cases. Keep attribution when importing test code or fixtures.
